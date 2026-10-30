@@ -39,8 +39,6 @@ Use `list_listings` for the signed-in user's inventory. When IDs are known, use 
 
 `list_listings`, `search_listings`, `get_listings_many`, and `search_listings_fulltext` return ID and title by default. Request additional supported fields through `include_fields`, such as `["description"]` for owner details or `["*"]` for all fields available to that operation. `*` must stand alone. Unsupported fields, duplicates, and explicitly empty selections are rejected. Field selection does not change search matching or coverage.
 
-`get_listings_many` accepts 1–50 IDs and performs separate detail retrievals, up to four concurrently. Results preserve input order and include per-listing errors. It is not an upstream bulk API and does not retry failed reads automatically. `include_search_metadata=false` is its default, avoiding an extra public search per listing.
-
 `get_listing` can supplement owner details with rental metadata from an exact public-search match. Set `include_search_metadata=false` when only owner contents or status are needed. Do not infer rental status from `trade_type=SELL`: this value can also occur on rentals. Treat `for_rent` as established only when `rental_status_verified=true`; null means unknown. Public search does not establish owner publication status.
 
 State whether information came from public search, the signed-in owner view, or the seller profile.
@@ -72,7 +70,7 @@ Use `create_listing`, `update_listing`, or `update_listings_many` for the reques
 
 Condition is optional. Map the user's description to a supported label, or omit it when unknown. Do not infer a condition grade from functionality or assume that rental equipment has a particular wear level. Use labels returned by `get_listing_options`, such as `Pent brukt`, rather than unsupported labels such as `Brukt`.
 
-Creation preserves the address supplied by FINN in the draft and verifies it during readback. It does not use a fixed default location. If the draft location is missing or invalid, have the user set it in FINN and resume with the same draft ID; do not invent a location or create a replacement draft.
+Creation preserves the address supplied by FINN in the draft and verifies it during readback. It does not use a fixed default location. If the draft location is missing or invalid, supply a verified location through MCP and resume with the same draft ID; do not invent a location or create a replacement draft.
 
 After failed creation, inspect any returned listing ID. Reuse a confirmed draft with `create_listing(draft_id=...)` rather than creating another listing to correct it.
 

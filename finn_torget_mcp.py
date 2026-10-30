@@ -50,6 +50,17 @@ PositiveInt = Annotated[int, Field(strict=True, ge=1)]
 NonBlankText = Annotated[str, Field(strict=True, pattern=r"\S")]
 
 
+class ListingLocation(BaseModel):
+    """Pickup address fields supported by FINN's recommerce form."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    postalcode: NonBlankText
+    country: NonBlankText
+    postalname: str | None = None
+    street: str | None = None
+
+
 DETAIL_FIELDS = ('price', 'images', 'condition', 'shoe_size', 'state', 'state_raw', 'state_source', 'publication_status', 'publication_status_verified', 'category', 'trade_type', 'for_rent', 'rental_status_verified', 'rental_status_source', 'description', 'search_metadata')
 SUMMARY_FIELDS = ('subtitle', 'state', 'expires', 'url')
 SEARCH_FIELDS = ('price', 'location', 'published', 'url', 'trade_type', 'ad_type')
@@ -509,7 +520,7 @@ def get_listing(
     include_description: StrictBool = True,
     include_search_metadata: Annotated[StrictBool, Field(description='Read rent/buy metadata from one exact public search. A search miss remains unknown and does not affect owner publication status.')] = True,
 ) -> RootModel[OwnerListing]:
-    """Read one of the signed-in user's own FINN Torget listings, including saved contents and publication status. This tool cannot read another seller's listing.
+    """Read one of the signed-in user's own FINN Torget listings, including the saved address, contents and publication status. This tool cannot read another seller's listing.
 
     Preferred when one own listing ID is already known; avoid searching for it again.
     Known non-Torget ad types are rejected before retrieving the Torget edit form.
@@ -526,7 +537,8 @@ def get_listing(
         if str(returned_id) != listing_id:
             raise RuntimeError("FINN returned a different owner listing ID")
         result = {"id": returned_id, "title": api._item_title(data), "price": api._price_amount(data),
-            "images": data.get("image") or [], "condition": data.get("condition"), "shoe_size": data.get("shoe_size")}
+            "images": data.get("image") or [], "condition": data.get("condition"), "shoe_size": data.get("shoe_size"),
+            "address": data.get("address") if isinstance(data.get("address"), dict) else None}
         result.update(_listing_state(html_path, str(returned_id), owner_lookup=owner_lookup))
         result["category"] = data.get("category")
         result["trade_type"] = data.get("trade_type")
@@ -627,7 +639,7 @@ def search_listings_fulltext(
 def get_listings_many(
     listing_ids: Annotated[list[ListingId], Field(description='1–50 FINN owner ad IDs. One separate detail retrieval per ID.', min_length=1, max_length=50)],
     include_search_metadata: Annotated[StrictBool, Field(description='Perform an additional public rent/buy search per ad. Slower; disabled by default.')] = False,
-    include_fields: Annotated[Annotated[list[Literal['id', 'title', '*', 'price', 'images', 'condition', 'shoe_size', 'state', 'state_raw', 'state_source', 'publication_status', 'publication_status_verified', 'category', 'trade_type', 'for_rent', 'rental_status_verified', 'rental_status_source', 'description', 'search_metadata']], Field(min_length=1)] | None, Field(description='Additional supported fields: price, images, condition, shoe_size, state, state_raw, state_source, publication_status, publication_status_verified, category, trade_type, for_rent, rental_status_verified, rental_status_source, description, search_metadata. Use [*] alone for all fields already available in this operation; never adds detail requests. Defaults: id and title. Explicit id/title selections are also accepted.')] = None,
+    include_fields: Annotated[Annotated[list[Literal['id', 'title', '*', 'price', 'address', 'images', 'condition', 'shoe_size', 'state', 'state_raw', 'state_source', 'publication_status', 'publication_status_verified', 'category', 'trade_type', 'for_rent', 'rental_status_verified', 'rental_status_source', 'description', 'search_metadata']], Field(min_length=1)] | None, Field(description='Additional supported fields: price, address, images, condition, shoe_size, state, state_raw, state_source, publication_status, publication_status_verified, category, trade_type, for_rent, rental_status_verified, rental_status_source, description, search_metadata. Use [*] alone for all fields already available in this operation; never adds detail requests. Defaults: id and title. Explicit id/title selections are also accepted.')] = None,
 ) -> RootModel[ListingReads]:
     """Read full owner listings, including descriptions, with separate costly detail retrievals.
 
@@ -636,7 +648,7 @@ def get_listings_many(
 
     Preferred when multiple own listing IDs are already known; use include_fields to return only needed details. Avoid searching for known IDs again.
     """
-    extra_fields = validate_include_fields(include_fields, ('price', 'images', 'condition', 'shoe_size', 'state', 'state_raw', 'state_source', 'publication_status', 'publication_status_verified', 'category', 'trade_type', 'for_rent', 'rental_status_verified', 'rental_status_source', 'description', 'search_metadata'))
+    extra_fields = validate_include_fields(include_fields, ('price', 'address', 'images', 'condition', 'shoe_size', 'state', 'state_raw', 'state_source', 'publication_status', 'publication_status_verified', 'category', 'trade_type', 'for_rent', 'rental_status_verified', 'rental_status_source', 'description', 'search_metadata'))
     if not 1 <= len(listing_ids) <= 50:
         raise ValueError("Provide between 1 and 50 listing IDs")
     if any(not isinstance(value, str) or not value.isascii() or not value.isdigit() or int(value) <= 0 for value in listing_ids):
@@ -973,12 +985,13 @@ def create_listing(
     shoe_size: str | None = None,
     publish_free_standard: Annotated[StrictBool, Field(description='Publish using only free Standard after creating and verifying the ad.')] = False,
     draft_id: Annotated[ListingId | None, Field(description='Resume this existing draft instead of creating a new ad. Inspect it first with get_listing/get_listing_options.')] = None,
+    location: Annotated[ListingLocation | None, Field(description='Explicit pickup location using FINN address fields. Requires postalcode and country; postalname and street are optional. Coordinates and other fields are unsupported. Use a verified address. Omitted or null preserves the draft location.')] = None,
 ) -> RootModel[ListingCreation]:
     """Create a FINN Torget listing and optionally publish free Standard.
 
-    Preserve the location FINN supplies in the draft. If it is missing or invalid,
-    set the location in FINN and resume using the returned draft ID; no fields or
-    photos are saved until the draft has a valid location.
+    Preserve the location FINN supplies unless an explicit location is provided.
+    If the draft location is missing or invalid, resume with the returned draft ID
+    and a verified location; no fields or photos are saved without a valid location.
     """
     _validate_condition(condition)
     if draft_id is not None and not draft_id.isdigit():
@@ -1030,6 +1043,8 @@ def create_listing(
             listing_id = fetched_id
             stage = "validating draft location and fields"
             args.select_html_path = html_path
+            if location is not None:
+                data["address"] = location.model_dump(exclude_unset=True, exclude_none=True)
             expected_address = api._populate_create_data(data, args)
             for image_path in image_paths:
                 stage = "uploading images"
@@ -1042,15 +1057,23 @@ def create_listing(
             with _html_state(listing_id) as verify_path:
                 verified_id, _, saved = api._item_put_body_from_create_html(verify_path)
                 status_info = _listing_state(verify_path, str(verified_id))
-            verified = (api._item_title(saved) == title and saved.get("description") == description
-                and str(api._price_amount(saved)) == str(price)
-                and str(saved.get("category")) == str(category_id)
-                and api._listing_address_matches(saved.get("address"), expected_address)
-                and all(str(saved.get(key)) == str(value) for key, value in getattr(args, "expected_select_fields", {}).items())
-                and all(image.get("uri") in {row.get("uri") for row in saved.get("image") or []}
-                        for image in data.get("image") or []))
-            if not verified:
-                raise RuntimeError("Created listing did not match its requested fields during ID readback")
+            checks = {
+                "id": str(verified_id) == str(listing_id),
+                "title": api._item_title(saved) == title,
+                "description": saved.get("description") == description,
+                "price": str(api._price_amount(saved)) == str(price),
+                "category": str(saved.get("category")) == str(category_id),
+                "address": api._listing_address_matches(saved.get("address"), expected_address),
+                "images": all(image.get("uri") in {row.get("uri") for row in saved.get("image") or []}
+                              for image in data.get("image") or []),
+            }
+            checks.update({key: str(saved.get(key)) == str(value)
+                           for key, value in getattr(args, "expected_select_fields", {}).items()})
+            mismatched = [key for key, matches in checks.items() if not matches]
+            if mismatched:
+                raise RuntimeError("Created listing did not match its requested fields during ID readback; "
+                                   "mismatched fields: " + ", ".join(mismatched) +
+                                   ". Outcome unconfirmed; inspect the listing before retrying.")
             submission_confirmed = False
             post_submission_content_verified = None
             verification_error = None

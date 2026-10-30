@@ -16,6 +16,7 @@ class Listing(TypedDict, total=False):
     url: str | None
     subtitle: str | None
     location: str | None
+    address: dict[str, Any] | None
     published: int | str | None
     expires: str | int | None
     images: list[dict[str, Any]]

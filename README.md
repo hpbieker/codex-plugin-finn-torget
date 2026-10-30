@@ -72,7 +72,7 @@ Requests go to FINN using your account where authentication is required. Informa
 - Search results and message searches can be limited or paginated. A partial search is not a complete account history.
 - Seller information can be missing. Ratings and identity verification are reported as supplied by FINN.
 - Changes and messages are checked by reading data back where supported. An unconfirmed outcome can still mean the action succeeded; check the current state before trying again.
-- New listings keep the location supplied by FINN in the draft. If it is missing or invalid, set the location in FINN and resume with the returned draft ID. The plugin does not assign a default location.
+- New listings keep the location supplied by FINN unless an explicit pickup location is provided. If it is missing or invalid, supply a verified location and resume with the returned draft ID. The plugin does not assign a default location.
 - Deleting a listing is permanent.
 
 ## Development

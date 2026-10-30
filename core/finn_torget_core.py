@@ -10,7 +10,6 @@ from datetime import datetime
 import html
 import json
 import mimetypes
-import math
 import os
 import re
 import shutil
@@ -921,47 +920,38 @@ def _description_for_create(args: argparse.Namespace) -> str:
 
 
 def _validated_draft_address(data: dict) -> dict:
-    """Validate and snapshot the location supplied by FINN without inventing values."""
+    """Validate and serialize only address fields in FINN's recommerce model."""
     address = data.get("address")
     valid = isinstance(address, dict) and all(
         isinstance(address.get(key), str) and address[key].strip()
-        for key in ("postalcode", "postalname", "country")
+        for key in ("postalcode", "country")
     )
     if valid:
-        for key, lower, upper in (("latitude", -90, 90), ("longitude", -180, 180)):
-            value = address.get(key)
-            try:
-                coordinate = float(value) if type(value) in (str, int, float) else float("nan")
-            except (ValueError, OverflowError):
-                coordinate = float("nan")
-            if not math.isfinite(coordinate) or not lower <= coordinate <= upper:
-                valid = False
-                break
+        valid = all(address.get(key) is None or isinstance(address[key], str)
+                    for key in ("street", "postalname"))
     if not valid:
         raise ValueError(
-            "Draft has no valid listing location. Set its location in FINN, then resume "
-            "with create_listing(draft_id=...). No listing fields or photos were saved."
+            "Draft has no valid listing location. Supply a verified location with "
+            "create_listing(draft_id=..., location=...), or set its location in FINN. No listing fields or photos were saved."
         )
-    return deepcopy(address)
+    return {key: deepcopy(address[key]) for key in ("street", "postalcode", "postalname", "country")
+            if key in address and address[key] is not None}
 
 
 def _listing_address_matches(actual: object, expected: dict) -> bool:
-    """Allow numeric coordinate formatting changes, but not a changed location."""
+    """Compare submitted address fields; allow FINN to enrich omitted fields."""
     if not isinstance(actual, dict):
         return False
     try:
         _validated_draft_address({"address": actual})
     except ValueError:
         return False
-    return all(
-        float(actual[key]) == float(value) if key in ("latitude", "longitude")
-        else actual.get(key) == value
-        for key, value in expected.items()
-    )
+    return all(actual.get(key) == value for key, value in expected.items())
 
 
 def _populate_create_data(data: dict, args: argparse.Namespace) -> dict:
     expected_address = _validated_draft_address(data)
+    data["address"] = deepcopy(expected_address)
     data["title"] = args.title
     data["description"] = _description_for_create(args)
     data["trade_type"] = args.trade_type
@@ -1001,7 +991,7 @@ def _new_recommerce_draft(args: argparse.Namespace) -> str:
 
 
 def _post_item_body(ad_id: str, etag: str, body_path: str, response_path: str) -> dict:
-    _run_safari_request(
+    status_text = _run_safari_request_capture(
         [
             "-L",
             "-X",
@@ -1015,16 +1005,31 @@ def _post_item_body(ad_id: str, etag: str, body_path: str, response_path: str) -
             f"@{body_path}",
             "-o",
             response_path,
+            "-w",
+            "%{http_code}",
         ]
     )
+    status_text = status_text.strip()
+    if not re.fullmatch(r"[0-9]{3}", status_text):
+        raise RuntimeError("FINN save returned no valid HTTP status; outcome unconfirmed. Inspect the listing before retrying.")
+    status = int(status_text)
+    if not 200 <= status < 300:
+        raise RuntimeError(f"FINN save failed with HTTP {status}; inspect the listing before retrying.")
+    raw = _read(response_path)
+    if not raw.strip():
+        if status in {204, 205}:
+            return {}  # No-content success still requires the caller's ID readback.
+        raise RuntimeError(f"FINN save returned an empty response with HTTP {status}; outcome unconfirmed. Inspect the listing before retrying.")
     try:
-        response = json.loads(_read(response_path))
+        response = json.loads(raw)
     except json.JSONDecodeError:
-        response = {}
-    violations = response.get("violations") if isinstance(response, dict) else None
-    if violations:
-        raise SystemExit(f"FINN validation violations for {ad_id}: {violations}")
-    return response if isinstance(response, dict) else {}
+        raise RuntimeError(f"FINN save returned invalid JSON with HTTP {status}; outcome unconfirmed. Inspect the listing before retrying.") from None
+    if not isinstance(response, dict):
+        raise RuntimeError(f"FINN save returned an unexpected JSON type with HTTP {status}; outcome unconfirmed. Inspect the listing before retrying.")
+    if response.get("violations"):
+        # Server messages may echo addresses, tokens or submitted values.
+        raise RuntimeError(f"FINN rejected listing fields (validation violations, HTTP {status}); inspect the listing before retrying.")
+    return response
 
 
 def _free_standard_urn_from_data(data: dict) -> str:
