@@ -196,12 +196,22 @@ def _message_context() -> tuple[str, str]:
     messages_url = "https://www.finn.no/messages"
     try:
         status, final_url, body = _request(messages_url, authenticated=True, timeout=60)
+    except api.SafariSocketError as exc:
+        raise RuntimeError(f"{exc.code}: {exc}") from None
+    except api.SafariSessionError as exc:
+        raise RuntimeError(f"{exc.category}: {exc}") from None
     except SystemExit as exc:
         # Cookie loading uses SystemExit; keep it a tool error, not a server exit.
         if str(exc).startswith("Safari has no FINN cookies"):
             raise RuntimeError("auth_required: Safari has no FINN cookies; sign in to FINN in Safari and retry") from None
-        raise RuntimeError("safari_session_unavailable: Could not import the Safari session; check the local Safari cookie service and retry") from None
-    except (URLError, TimeoutError, OSError):
+        raise RuntimeError("safari_session_error: Could not import the Safari session") from None
+    except TimeoutError:
+        raise RuntimeError("messaging_timeout: Timed out fetching FINN messages") from None
+    except URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise RuntimeError("messaging_timeout: Timed out fetching FINN messages") from None
+        raise RuntimeError("messaging_network_error: Could not fetch FINN messages; check connectivity and retry") from None
+    except OSError:
         raise RuntimeError("messaging_network_error: Could not fetch FINN messages; check connectivity and retry") from None
     if status == 401:
         raise RuntimeError("auth_required: FINN messages returned HTTP 401; sign in to FINN in Safari and retry")

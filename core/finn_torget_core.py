@@ -13,7 +13,6 @@ import mimetypes
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import time
@@ -23,6 +22,8 @@ from http.cookiejar import Cookie, CookieJar
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlparse
 from urllib.request import HTTPRedirectHandler, HTTPCookieProcessor, Request, build_opener, urlopen
+
+from safari_socket import DEFAULT_TIMEOUT_SECONDS, SafariSocketError, fetch_cookie_jar
 
 
 BASE_SEARCH_URL = "https://www.finn.no/recommerce/forsale/search"
@@ -617,32 +618,27 @@ def _verify_edit_state(args: argparse.Namespace) -> bool:
     return ok
 
 
-def _safari_cookie_jar(url: str) -> CookieJar:
+class SafariSessionError(RuntimeError):
+    """Sanitized, categorized failure from the supported local Safari service."""
+
+    def __init__(self, category: str, message: str):
+        self.category = category
+        super().__init__(message)
+
+
+def _safari_cookie_jar(url: str, *, deadline: float | None = None) -> CookieJar:
     """Import domain-scoped Safari cookies through the local socket, in memory."""
     parsed = urlparse(url)
     host = parsed.hostname
     if not host:
         raise SystemExit("Could not determine FINN request host")
-    socket_path = os.environ.get("CURL_SAFARI_SOCKET_PATH", "/private/tmp/curl-safari.sock")
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.settimeout(10)
-            client.connect(socket_path)
-            client.sendall(json.dumps({"op": "fetch", "domain": host, "url": url}).encode() + b"\n")
-            with client.makefile("rb") as reader:
-                response = reader.readline(1_048_577)
-    except OSError as exc:
-        raise SystemExit(f"Could not read Safari cookies through the local socket: {exc}") from exc
-    try:
-        payload = json.loads(response) if len(response) <= 1_048_576 else None
-    except (ValueError, UnicodeError):
-        payload = None
-    if not isinstance(payload, dict) or payload.get("ok") is not True or not isinstance(payload.get("cookie_jar"), str):
-        raise SystemExit("Safari cookie service did not return a valid cookie jar")
+    if deadline is None:
+        deadline = time.monotonic() + DEFAULT_TIMEOUT_SECONDS
+    cookie_text = fetch_cookie_jar(url, deadline=deadline)
 
     jar = CookieJar()
     now = int(time.time())
-    for line in payload["cookie_jar"].splitlines():
+    for line in cookie_text.splitlines():
         http_only = line.startswith("#HttpOnly_")
         fields = line.removeprefix("#HttpOnly_").split("\t")
         if len(fields) != 7 or fields[0].startswith("#"):
@@ -669,7 +665,7 @@ def _safari_cookie_jar(url: str) -> CookieJar:
             rfc2109=False,
         ))
     if not list(jar):
-        raise SystemExit("Safari has no FINN cookies; log in to FINN in Safari and retry")
+        raise SafariSessionError("auth_required", "Safari has no valid FINN cookies; sign in to FINN in Safari and retry")
     return jar
 
 

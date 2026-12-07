@@ -68,12 +68,37 @@ class MessageContextTests(unittest.TestCase):
 
     def test_session_and_network_errors_are_sanitized_tool_errors(self):
         for error, code in ((SystemExit('Safari has no FINN cookies'), 'auth_required'),
-                            (SystemExit('socket secret'), 'safari_session_unavailable'),
+                            (SystemExit('socket secret'), 'safari_session_error'),
                             (URLError('secret'), 'messaging_network_error'),
-                            (TimeoutError('secret'), 'messaging_network_error')):
+                            (TimeoutError('secret'), 'messaging_timeout'),
+                            (URLError(TimeoutError('secret')), 'messaging_timeout')):
             with self.subTest(code=code), patch.object(m, '_request', side_effect=error):
                 with self.assertRaisesRegex(RuntimeError, code) as caught:
                     m._message_context()
+                self.assertNotIn('secret', str(caught.exception))
+
+    def test_finn_cookie_read_uses_an_absolute_deadline_by_default(self):
+        url = "https://www.finn.no/messages"
+        with patch.object(m.api.time, "monotonic", return_value=30.0), patch.object(
+            m.api, "fetch_cookie_jar", return_value=""
+        ) as fetch:
+            with self.assertRaises(m.api.SafariSessionError):
+                m.api._safari_cookie_jar(url)
+        fetch.assert_called_once_with(url, deadline=30.0 + m.api.DEFAULT_TIMEOUT_SECONDS)
+
+    def test_local_safari_transport_errors_remain_distinct_from_finn_auth(self):
+        cases = (
+            (m.api.SafariSocketError('safari_socket_access_denied', 'connect'), 'safari_socket_access_denied'),
+            (m.api.SafariSocketError('safari_socket_service_unavailable', 'connect'), 'safari_socket_service_unavailable'),
+            (m.api.SafariSocketError('safari_socket_timeout', 'read'), 'safari_socket_timeout'),
+            (m.api.SafariSocketError('safari_socket_invalid_response', 'decode'), 'safari_socket_invalid_response'),
+            (m.api.SafariSessionError('auth_required', 'Safari has no valid FINN cookies'), 'auth_required'),
+        )
+        for error, code in cases:
+            with self.subTest(code=code), patch.object(m, '_request', side_effect=error):
+                with self.assertRaisesRegex(RuntimeError, code) as caught:
+                    m._message_context()
+                self.assertNotIn('cookie_jar', str(caught.exception))
                 self.assertNotIn('secret', str(caught.exception))
 
 
