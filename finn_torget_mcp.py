@@ -36,9 +36,9 @@ from listing_fulltext import search_rows
 from listing_fields import validate_include_fields, project_listing
 from tool_contracts import (
     Listing, OwnerListing, SearchResults, OwnerListings, CategoryResults, ListingReads,
-    FulltextResults, ListingSeller, Conversations, ConversationMessages,
+    FulltextResults, ListingSeller, Conversations, ConversationMessages, ConversationBatch,
     MessageSearch, MessageSend, ListingUpdateResult, ListingUpdates,
-    ListingOptions, DownloadedImage, SavedSearch, SavedSearchChange,
+    ListingOptions, DownloadedImage, DownloadedConversationAttachment, SavedSearch, SavedSearchChange,
     ListingPublication, ListingCreation, ListingDeletion,
 )
 
@@ -270,9 +270,15 @@ def _conversation_rows(group: dict, base: str, login_id: str, offset: int = 0) -
         return [r for r in raw[offset:offset + 10] if isinstance(r, dict)]
     if not item_id or not item_type:
         return []
+    return _listing_conversation_rows(base, login_id, str(item_type), str(item_id), offset)
+
+
+def _listing_conversation_rows(base: str, login_id: str, item_type: str, listing_id: str, offset: int) -> list[dict]:
     query = urlencode({"offset": offset, "limit": 10})
-    data = _message_json(f"{base}/api/conversations/users/{login_id}/conversationgroups/{quote(str(item_type), safe='')}/{quote(str(item_id), safe='')}?{query}")
-    return [r for r in data if isinstance(r, dict)] if isinstance(data, list) else []
+    data = _message_json(f"{base}/api/conversations/users/{login_id}/conversationgroups/{quote(item_type, safe='')}/{quote(listing_id, safe='')}?{query}")
+    if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
+        raise RuntimeError("messaging_response_invalid: Expected a FINN conversation list")
+    return data
 
 
 def _finn_summary(row: dict, group: dict | None = None) -> dict:
@@ -557,7 +563,7 @@ def get_public_listings_many(
             "failed": len(listing_ids) - succeeded, "results": results}
 
 
-def _download_image(url: str, output_path: str) -> dict:
+def _download_image(url: str, output_path: str, *, authenticated: bool = False) -> dict:
     parsed = urlparse(url)
     allowed = {"finn.no", "finncdn.no"}
     host = (parsed.hostname or "").lower()
@@ -569,7 +575,9 @@ def _download_image(url: str, output_path: str) -> dict:
     request = Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "image/*"})
     temporary_path: Path | None = None
     try:
-        with urlopen(request, timeout=60) as response:
+        opener = (build_opener(HTTPCookieProcessor(api._safari_cookie_jar(url)), api._SafeRedirect()).open
+                  if authenticated else urlopen)
+        with opener(request, timeout=60) as response:
             final = urlparse(response.geturl())
             final_host = (final.hostname or "").lower()
             if final.scheme != "https" or not any(final_host == domain or final_host.endswith("." + domain) for domain in allowed):
@@ -1649,12 +1657,16 @@ def list_conversations(
     limit: Annotated[int, Field(description='Maximum conversations to return (1-100).', strict=True, ge=1, le=100)] = 50,
     cursor: Annotated[OpaqueCursor | None, Field(description='Cursor returned by the previous page, if any.')] = None,
     unread_only: StrictBool = False,
+    listing_id: Annotated[ListingId | None, Field(description='Only return conversations for this FINN listing ID. Keep the same filter when continuing with a cursor.')] = None,
 ) -> RootModel[Conversations]:
     """Read FINN message threads in listing groups. This tool never sends messages."""
     state = {"offset": 0, "group": 0, "conversation": 0}
     if cursor:
         try:
             decoded = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+            if listing_id is not None and isinstance(decoded, dict):
+                if decoded.pop("listing_id", None) != listing_id:
+                    raise ValueError("Cursor belongs to a different listing")
             if (not isinstance(decoded, dict) or set(decoded) != set(state)
                     or any(type(value) is not int or value < 0 for value in decoded.values())):
                 raise ValueError("Cursor must contain nonnegative integer positions")
@@ -1662,12 +1674,13 @@ def list_conversations(
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
             raise ValueError("Invalid conversation cursor") from exc
     base, login_id = _message_context()
+    if listing_id is not None:
+        return _list_listing_conversations(base, login_id, listing_id, state["offset"], limit, unread_only)
     groups = _conversation_groups(base, login_id, state["offset"])
     rows: list[dict] = []
     next_state = None
     for group_index in range(state["group"], len(groups)):
         group = groups[group_index]
-        item = group.get("groupBasis", {}).get("itemInfo", {})
         total = int(group.get("totalNumberOfConversations") or 0)
         conv_offset = state["conversation"] if group_index == state["group"] else 0
         while conv_offset < total and len(rows) < limit:
@@ -1709,6 +1722,12 @@ def get_conversation(
     if not conversation_id.strip():
         raise ValueError("conversation_id cannot be empty")
     base, login_id = _message_context()
+    return _read_conversation_messages(base, login_id, conversation_id, limit, before)
+
+
+def _read_conversation_messages(
+    base: str, login_id: str, conversation_id: str, limit: int, before: str | None = None,
+) -> ConversationMessages:
     messages, seen = [], set()
     cursor = before
     older_cursor = None
@@ -1786,11 +1805,11 @@ def _existing_listing_conversation(base: str, login_id: str, listing_id: str) ->
 
 
 def _send_text(base: str, login_id: str, body: str, *, conversation_id: str | None = None,
-               listing_id: str | None = None) -> dict:
+               listing_id: str | None = None, attachment: dict[str, str] | None = None) -> dict:
     message_id = str(uuid.uuid4())
     sent = datetime.now().astimezone().isoformat(timespec="milliseconds")
     message = {"clientMessageId": message_id, "body": body, "messageType": "textMessage",
-               "attachments": []}
+               "attachments": [attachment] if attachment is not None else []}
     url = f"{base}/api/conversations/users/{login_id}/conversations"
     if conversation_id:
         url += f"/{quote(conversation_id, safe='')}/messages"
@@ -1825,7 +1844,12 @@ def _send_text(base: str, login_id: str, body: str, *, conversation_id: str | No
         if conversation_id:
             rows = _finn_messages(base, login_id, conversation_id, None, 50)
             for row in rows:
-                if (row.get("id") == message_id or row.get("clientMessageId") == message_id) and row.get("body") == body and row.get("outgoing") is True:
+                same_body = (row.get("body") or "") == body if attachment else row.get("body") == body
+                same_attachment = attachment is None or any(
+                    isinstance(item, dict) and item.get("objectId") == attachment["objectId"]
+                    for item in row.get("attachments") or []
+                )
+                if (row.get("id") == message_id or row.get("clientMessageId") == message_id) and same_body and same_attachment and row.get("outgoing") is True:
                     verified, server_message_id = True, row.get("id")
                     break
     except (Exception, SystemExit):
@@ -1836,6 +1860,28 @@ def _send_text(base: str, login_id: str, body: str, *, conversation_id: str | No
         "write_attempted": True, "write_request_accepted": accepted,
         "request_error": request_error, "verification_error": verification_error,
         "recovered_after_write_error": verified and not accepted, "retry_send": False}
+
+
+def _list_listing_conversations(
+    base: str, login_id: str, listing_id: str, offset: int, limit: int, unread_only: bool,
+) -> Conversations:
+    rows = []
+    next_cursor = None
+    while True:
+        page = _listing_conversation_rows(base, login_id, "ad", listing_id, offset)
+        for row in page:
+            summary = _finn_summary(row)
+            if not unread_only or int(summary.get("unread_count") or 0) > 0:
+                if len(rows) == limit:
+                    continuation = {"offset": offset, "group": 0, "conversation": 0, "listing_id": listing_id}
+                    next_cursor = base64.urlsafe_b64encode(json.dumps(continuation, separators=(",", ":")).encode()).decode().rstrip("=")
+                    break
+                rows.append(summary)
+            offset += 1
+        if next_cursor or len(page) < 10:
+            break
+    return {"conversations": rows, "count": len(rows), "next_cursor": next_cursor,
+        "complete": next_cursor is None, "unread_only": unread_only}
 
 
 @mcp.tool()
@@ -1851,6 +1897,63 @@ def send_message(
     # Verify access before writing; the account ID always comes from the signed-in session.
     _message_json(f"{base}/api/conversations/users/{login_id}/conversations/{quote(conversation_id, safe='')}")
     return _send_text(base, login_id, body, conversation_id=conversation_id)
+
+
+def _upload_message_image(base: str, login_id: str, path: Path, content_type: str, image: bytes) -> dict[str, str]:
+    query = urlencode({"contentType": content_type})
+    try:
+        credentials = _message_json(f"{base}/api/conversations/users/{login_id}/attachments/credentials?{query}")
+        upload_url = credentials["uploadUrl"]
+        object_id = credentials["objectId"]
+        signature = credentials["proxyRequestHmac"]
+        parsed = urlparse(upload_url)
+        if (parsed.scheme != "https" or parsed.netloc != "www.finn.no" or parsed.fragment
+                or not isinstance(signature, str) or not signature
+                or not isinstance(object_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", object_id)):
+            raise ValueError("Invalid FINN upload credentials")
+
+        boundary = uuid.uuid4().hex
+        filename = f"image{path.suffix.lower()}"
+        multipart = (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n"
+        ).encode() + image + f"\r\n--{boundary}--\r\n".encode()
+        url = upload_url + ("&" if parsed.query else "?") + urlencode({"x-mc-h": signature})
+        status, _, response = _request(url, method="POST", data=multipart,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            authenticated=True, timeout=60)
+        uploaded = _parse_json_response(status, response, "FINN attachment upload")
+        uploaded_type = uploaded.get("contentType")
+        if not isinstance(uploaded_type, str) or not uploaded_type.startswith("image/"):
+            raise ValueError("FINN did not confirm an image upload")
+    except (Exception, SystemExit):
+        raise RuntimeError("messaging_attachment_upload_error: Could not upload image; no message was sent") from None
+    return {"objectId": object_id, "contentType": uploaded_type, "name": path.name}
+
+
+@mcp.tool()
+@validate_call(config=ConfigDict(strict=True, validate_default=True))
+def send_image_message(
+    conversation_id: Annotated[ConversationId, Field(description='ID of an existing FINN conversation.')],
+    image_path: Annotated[NonBlankText, Field(description='Local path of the image explicitly authorized for sending.')],
+    body: Annotated[str, Field(description='Optional caption explicitly authorized for sending.')] = "",
+) -> RootModel[MessageSend]:
+    """Upload one image and send it in an existing FINN conversation. Requires explicit send authorization. Never retries a write."""
+    path = Path(image_path).expanduser()
+    content_type = api.mimetypes.guess_type(path.name)[0]
+    if content_type not in {"image/jpeg", "image/png", "image/gif", "image/webp", "image/heic", "image/heif", "image/avif"}:
+        raise ValueError("Unsupported image type")
+    if not path.is_file():
+        raise FileNotFoundError("Image file does not exist")
+    max_bytes = 20 * 1024 * 1024
+    with path.open("rb") as source:
+        image = source.read(max_bytes + 1)
+    if not image or len(image) > max_bytes:
+        raise ValueError("Image must be nonempty and at most 20 MiB")
+    base, login_id = _message_context()
+    _message_json(f"{base}/api/conversations/users/{login_id}/conversations/{quote(conversation_id, safe='')}")
+    attachment = _upload_message_image(base, login_id, path, content_type, image)
+    return _send_text(base, login_id, body, conversation_id=conversation_id, attachment=attachment)
 
 
 def _seller_json(url: str) -> dict:
@@ -1889,10 +1992,97 @@ def _seller_integer(value: object) -> int | None:
 
 @mcp.tool()
 @validate_call(config=ConfigDict(strict=True, validate_default=True))
+def download_conversation_attachment(
+    conversation_id: Annotated[ConversationId, Field(description='Conversation ID from list_conversations or list_conversations_many.')],
+    message_id: Annotated[NonBlankText, Field(description='Message ID from the conversation.')],
+    attachment_index: Annotated[int, Field(description='One-based attachment position in the message.', strict=True, ge=1)],
+    output_path: Annotated[NonBlankText, Field(description='Destination path in an existing local directory. Existing files are never overwritten.')],
+) -> RootModel[DownloadedConversationAttachment]:
+    """Download an image attached to a FINN message using the current Safari login."""
+    base, login_id = _message_context()
+    before = None
+    while True:
+        page = _read_conversation_messages(base, login_id, conversation_id, 50, before)
+        message = next((row for row in page["messages"] if row.get("id") == message_id), None)
+        if message is not None:
+            break
+        older = page["older_cursor"]
+        if older is None or (before is not None and int(older) >= int(before)):
+            raise ValueError("Message not found in the specified conversation")
+        before = older
+
+    attachments = message.get("attachments") or []
+    if attachment_index > len(attachments):
+        raise ValueError("Attachment index is outside the message's attachment list")
+    attachment = attachments[attachment_index - 1]
+    object_id = attachment.get("objectId")
+    content_type = attachment.get("contentType")
+    if not isinstance(content_type, str) or not content_type.startswith("image/"):
+        raise ValueError("The selected attachment is not an image")
+    if not isinstance(object_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", object_id):
+        raise RuntimeError("FINN did not return a valid attachment ID")
+    url = f"{base}/api/conversations/users/{login_id}/attachments/{object_id}"
+    result = _download_image(url, output_path, authenticated=True)
+    return {**result, "conversation_id": conversation_id, "message_id": message_id,
+            "attachment_index": attachment_index}
+
+
+@mcp.tool()
+@validate_call(config=ConfigDict(strict=True, validate_default=True))
+def list_conversations_many(
+    listing_ids: Annotated[list[ListingId], Field(min_length=1, max_length=50)],
+    message_limit: Annotated[int, Field(description='Recent messages per conversation (0–200). Zero returns summaries only.', strict=True, ge=0, le=200)] = 0,
+    conversation_limit: Annotated[int, Field(description='Maximum conversations per listing (1–100). Continue with list_conversations using the returned cursor.', strict=True, ge=1, le=100)] = 20,
+    message_fields: Annotated[
+        list[Literal['id', 'body', 'sent', 'messageType', 'outgoing', 'read', 'partnerRead', 'attachments']] | None,
+        Field(min_length=1, max_length=8, description='Fields to return per message when message_limit is positive. Use body, sent and outgoing for compact message history. Omit for all available fields.'),
+    ] = None,
+) -> RootModel[ConversationBatch]:
+    """Read conversation groups directly for 1–50 Torget listings, in input order.
+
+    Fetches up to four listings concurrently. An empty conversation list means
+    FINN returned no conversations. Lookup errors and message errors are reported
+    separately. This tool never sends messages.
+    """
+    base, login_id = _message_context()
+
+    def read_listing(listing_id: str):
+        try:
+            page = _list_listing_conversations(base, login_id, listing_id, 0, conversation_limit, False)
+        except (Exception, SystemExit):
+            return {"listing_id": listing_id, "error": "Could not retrieve conversations from FINN."}
+
+        conversations = []
+        for summary in page["conversations"]:
+            item = dict(summary)
+            if message_limit:
+                conversation_id = summary["conversation_id"]
+                try:
+                    if not conversation_id or not re.fullmatch(r"[A-Za-z0-9_-]+", conversation_id):
+                        raise ValueError("Invalid conversation ID")
+                    message_page = _read_conversation_messages(base, login_id, conversation_id, message_limit)
+                    if message_fields is not None:
+                        message_page["messages"] = [
+                            {key: value for key, value in message.items() if key in message_fields}
+                            for message in message_page["messages"]
+                        ]
+                    item["message_page"] = message_page
+                except (Exception, SystemExit):
+                    item["message_error"] = "Could not retrieve messages from FINN."
+            conversations.append(item)
+        return {"listing_id": listing_id, "conversations": conversations,
+                "next_cursor": page["next_cursor"], "complete": page["complete"]}
+
+    with ThreadPoolExecutor(max_workers=min(4, len(listing_ids))) as pool:
+        return {"results": list(pool.map(read_listing, listing_ids))}
+
+
+@mcp.tool()
+@validate_call(config=ConfigDict(strict=True, validate_default=True))
 def get_listing_seller(
     listing_id: Annotated[ListingId, Field(description='FINN Torget listing ID whose seller profile to read.')],
 ) -> RootModel[ListingSeller]:
-    """Read a Torget seller's visible profile, verification and ratings. Never sends or creates a conversation."""
+    """Read a Torget seller's profile, ratings and known contact method. Never sends or creates a conversation."""
     if not isinstance(listing_id, str) or not re.fullmatch(r"[1-9][0-9]*", listing_id):
         raise ValueError("A numeric FINN listing ID is required")
     base, _ = _message_context()
@@ -1919,15 +2109,22 @@ def get_listing_seller(
             rating = parsed_score
     name = contact.get("ownerName")
     verified = contact.get("ownerEidVerified")
-    return {"listing_id": listing_id, "seller": {
+    segment = contact.get("segment")
+    contact_type = contact.get("type")
+    seller = {
         "name": name if isinstance(name, str) and name.strip() else None,
         "profile_url": profile_url,
-        "type": {"PRIVATE": "private"}.get(contact.get("segment")) if isinstance(contact.get("segment"), str) else None,
+        "type": {"PRIVATE": "private", "PROFESSIONAL": "professional"}.get(segment) if isinstance(segment, str) else None,
         "member_since": _seller_integer(contact.get("ownerMemberSince")),
         "identity_verified": verified if type(verified) is bool else None,
         "rating_score": rating,
         "rating_count": _seller_integer(contact.get("ownerRatingCount")),
-    }}
+    }
+    if contact_type == "MESSAGING":
+        seller["contact_method"] = "finn_message"
+    elif contact_type == "EMAIL":
+        seller["contact_method"] = "email"
+    return {"listing_id": listing_id, "seller": seller}
 
 
 @mcp.tool()
@@ -1943,7 +2140,10 @@ def send_listing_message(
         raise ValueError("Message body cannot be empty")
     base, login_id = _message_context()
     contact = _message_json(f"{base}/api/contact/configuration/{listing_id}")
-    if not isinstance(contact, dict) or contact.get("type") != "MESSAGING":
+    contact_type = contact.get("type") if isinstance(contact, dict) else None
+    if contact_type == "EMAIL":
+        raise RuntimeError("email_contact_only: FINN lists email as the contact method; no message send attempted")
+    if contact_type != "MESSAGING":
         raise RuntimeError("messaging_unavailable: Listing does not support messaging; nothing sent")
     if contact.get("isOwner") is not False:
         raise RuntimeError("messaging_owner_check_failed: Cannot contact own or unverified listing; nothing sent")

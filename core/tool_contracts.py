@@ -114,7 +114,8 @@ class FulltextResults(TypedDict):
 class Seller(TypedDict):
     name: str | None
     profile_url: str | None
-    type: Literal['private'] | None
+    type: Literal['private', 'professional'] | None
+    contact_method: NotRequired[Literal['finn_message', 'email']]
     member_since: int | None
     identity_verified: bool | None
     rating_score: float | None
@@ -165,6 +166,23 @@ class ConversationMessages(TypedDict):
     messages: list[Message]
     count: int
     older_cursor: str | None
+
+
+class BatchConversation(ConversationSummary):
+    message_page: NotRequired[ConversationMessages]
+    message_error: NotRequired[str]
+
+
+class ListingConversationResult(TypedDict):
+    listing_id: str
+    conversations: NotRequired[list[BatchConversation]]
+    next_cursor: NotRequired[str | None]
+    complete: NotRequired[bool]
+    error: NotRequired[str]
+
+
+class ConversationBatch(TypedDict):
+    results: list[ListingConversationResult]
 
 
 class MessageMatch(TypedDict):
@@ -242,6 +260,15 @@ class DownloadedImage(TypedDict):
     listing_id: str
     image_index: int
     image_uri: str
+
+
+class DownloadedConversationAttachment(TypedDict):
+    path: str
+    bytes: int
+    content_type: str
+    conversation_id: str
+    message_id: str
+    attachment_index: int
 
 
 class SavedSearch(TypedDict):

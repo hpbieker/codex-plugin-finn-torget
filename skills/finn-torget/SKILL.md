@@ -60,7 +60,7 @@ Report the statuses searched and the number scanned against `total_available`. `
 
 ## Seller profiles
 
-Use `get_listing_seller(listing_id)` for visible seller information. It does not send a message or create a conversation.
+Use `get_listing_seller(listing_id)` for visible seller information and to check the contact method before proposing a message. Seller `type` can be `private` or `professional`. The `contact_method` field is `finn_message` or `email` when known, and is omitted otherwise. It does not include an email address. This tool does not send a message or create a conversation.
 
 The `seller` object contains `name`, `profile_url`, `type`, `member_since`, `identity_verified`, `rating_score`, and `rating_count`. Missing or malformed fields are null; false verification and zero ratings remain distinct from missing values. Unknown seller types are null, and anonymous profiles omit the profile URL. Present ratings and verification as FINN's reported information, not an independent endorsement.
 
@@ -101,9 +101,21 @@ Supported notification values are `web`, `push`, and `email`. An empty list disa
 
 Use `list_conversations` to browse grouped inbox threads, `get_conversation` to read a thread, and `search_messages` to search a bounded set of recent threads and messages. Respect pagination and report incomplete search coverage. These tools do not send messages.
 
+When the Torget listing ID is known, pass `listing_id` to `list_conversations`. It fetches the listing's conversation group directly. Keep the same `listing_id` and `unread_only` values when following `next_cursor`. The direct lookup does not include the listing title or status.
+
+For 1–50 known listing IDs, use `list_conversations_many`. Set `message_limit` to include recent messages per conversation, or leave it at zero for summaries. An empty `conversations` list means FINN returned no conversations. Check `error` per listing and `message_error` per conversation. If a listing returns `next_cursor`, continue with `list_conversations` using that listing ID and cursor.
+
+For compact message history, pass `message_fields=["body", "sent", "outgoing"]`. Use `get_conversation` with the message page's `older_cursor` as `before` to read older messages.
+
+Use `download_conversation_attachment` to save an image from a FINN message. Get the conversation ID, message ID, and one-based attachment position from `get_conversation` or a batch that includes message IDs and attachments. Provide a local destination path in an existing directory.
+
+Use `send_image_message` to send one local image in an existing conversation, with an optional caption. Get explicit authorization for the recipient, image, and caption before calling it.
+
 Use `send_listing_message(listing_id, body)` to contact a seller from a listing. It reuses an existing conversation when available or creates a conversation with its first message. Use `send_message(conversation_id, body)` for an existing conversation. Both resolve the signed-in account ID internally and require an explicitly authorized message.
 
-Both sending tools perform at most one write and verify the message by reading back its client message ID, body, and outgoing direction. Only `verified=true` confirms sending. `write_request_accepted` alone is not confirmation. For `outcome=unconfirmed`, inspect the returned conversation and client message IDs; do not automatically send again.
+When `send_listing_message` returns `email_contact_only`, FINN lists email as the contact method and no send was attempted. Report the contact method and skip any retry through FINN messaging. An email is a separate action that requires a verified address and authorization for that channel.
+
+Each send makes at most one message write and verifies the client message ID, body, and outgoing direction by reading back the message. For image messages, verification also checks the attachment ID. Only `verified=true` confirms sending. `write_request_accepted` alone is not confirmation. For `outcome=unconfirmed`, inspect the returned conversation and client message IDs; do not automatically send again.
 
 ## Write outcomes and deletion
 
