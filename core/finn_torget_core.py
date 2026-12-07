@@ -804,11 +804,25 @@ def _select_saved_search(rows: list[dict], search_id: int | None, name: str | No
 
 
 def _saved_search_summary(row: dict) -> dict:
+    parameters = row.get("parameters")
+    parameters = parameters if isinstance(parameters, dict) else {}
+    query_value = parameters.get("q")
+    query = (query_value[0] if isinstance(query_value, list) and query_value
+             else query_value if isinstance(query_value, str) else None)
+    # Return only known search criteria. Internal identifiers such as stored-id
+    # and future opaque fields are intentionally omitted.
+    filter_keys = (
+        "category", "sub_category", "product_category", "location",
+        "price_from", "price_to", "condition", "sort", "published",
+        "trade_type", "for_rent", "dealer_segment", "seller", "param",
+    )
     return {
         "id": row.get("id"),
         "name": row.get("description"),
         "notifications": row.get("notifications") or [],
         "category": row.get("verticalDescription") or row.get("searchKeyDescription"),
+        "query": query,
+        "filters": {key: parameters[key] for key in filter_keys if key in parameters},
     }
 
 

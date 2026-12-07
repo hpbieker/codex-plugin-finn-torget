@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import sys
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
 
 from jsonschema import Draft202012Validator
 from pydantic import TypeAdapter, ValidationError
@@ -144,6 +145,104 @@ class ContractTests(unittest.TestCase):
             self.assertEqual(read.call_args.args[2],conversation_id)
             m.send_message(conversation_id,'Test')
             self.assertEqual(send.call_args.kwargs['conversation_id'],conversation_id)
+
+    def test_run_saved_search_preserves_query_and_uses_requested_page(self):
+        for query in ("jacket blue", ["jacket blue"]):
+            with self.subTest(query=query):
+                saved = {"id": 1, "searchKey": m.api.DEFAULT_SEARCH_KEY, "parameters": {
+                    "q": query, "for_rent": ["1"], "location": ["0.20061"],
+                    "page": ["99"], "stored-id": ["1"],
+                }}
+                with patch.object(m, "_request", side_effect=[
+                    (200, "", json.dumps([saved]).encode()),
+                    (200, "", b'{"docs":[],"metadata":{"paging":{"current":3,"last":3}}}'),
+                ]) as request:
+                    result = m.search_listings(saved_search_id=1, page=3)
+                self.assertEqual(parse_qs(urlparse(request.call_args.args[0]).query), {
+                    "q": ["jacket blue"], "for_rent": ["1"], "location": ["0.20061"], "page": ["3"],
+                })
+                self.assertEqual(result["rental_filter"], "rent")
+
+    def test_run_saved_search_rejects_conflicting_query_and_unknown_id(self):
+        with patch.object(m, "_request", return_value=(200, "", b"[]")) as request:
+            with self.assertRaisesRegex(ValueError, "cannot be combined"):
+                m.search_listings(query="other", saved_search_id=1)
+            request.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "Could not find a saved search"):
+                m.search_listings(saved_search_id=1)
+            request.assert_called_once()
+
+    def test_delete_saved_search_requires_matching_id_on_preflight_and_readback(self):
+        wrong_id = (200, "", b'{"id":2}')
+        with patch.object(m, "_request", return_value=wrong_id) as request:
+            with self.assertRaisesRegex(RuntimeError, "did not identify the requested search"):
+                m.delete_saved_search(1)
+            request.assert_called_once()
+        with patch.object(m, "_request", side_effect=[
+            (200, "", b'{"id":1,"description":"Fixture"}'), (204, "", b""), wrong_id,
+        ]) as request:
+            with self.assertRaisesRegex(RuntimeError, "verification failed"):
+                m.delete_saved_search(1)
+        self.assertEqual(
+            [call.kwargs.get("method", "GET") for call in request.call_args_list],
+            ["GET", "DELETE", "GET"],
+        )
+
+    def test_saved_search_query_update_preserves_existing_filters_and_notifications(self):
+        params = {"q": ["old"], "location": ["0.20061", "1.20003.20046"],
+                  "product_category": ["2.69.3962.255"], "stored-id": ["1"]}
+        before = {"id": 1, "type": "alert", "searchKey": m.api.DEFAULT_SEARCH_KEY,
+                  "description": "Old", "parameters": params, "notifications": ["PUSH"]}
+        query = "swix triac (145 OR 150)"
+        after = {**before, "description": "New", "parameters": {**params, "q": [query]}}
+        search_params = {key: value for key, value in after["parameters"].items() if key != "stored-id"}
+        metadata = {"metadata": {"is_savable_search": True, "search_key": before["searchKey"],
+                                 "params": search_params}}
+
+        with patch.object(m, "_request", side_effect=[
+            (200, "", json.dumps([before]).encode()),
+            (200, "", json.dumps(metadata).encode()),
+            (200, "", b""),
+            (200, "", json.dumps([after]).encode()),
+        ]) as request:
+            result = asyncio.run(m.mcp.call_tool("update_saved_search",
+                {"search_id": 1, "query": query, "name": " New "})).structured_content
+
+        validation, write = request.call_args_list[1:3]
+        self.assertEqual(parse_qs(urlparse(validation.args[0]).query), search_params)
+        self.assertEqual(write.kwargs["method"], "POST")
+        self.assertEqual(json.loads(write.kwargs["data"]), {**after, "userKey": None})
+        self.assertEqual(result, {"id": 1, "query": query, "name": "New",
+                                  "notifications": ["PUSH"], "verified": True})
+
+    def test_saved_search_rejects_query_when_finn_drops_an_existing_filter(self):
+        row = {"id": 1, "searchKey": m.api.DEFAULT_SEARCH_KEY,
+               "parameters": {"q": ["old"], "location": ["0.20061"]}}
+        metadata = {"metadata": {"is_savable_search": True, "search_key": row["searchKey"],
+                                 "params": {"q": ["new"]}}}
+        with patch.object(m, "_request", side_effect=[
+            (200, "", json.dumps([row]).encode()),
+            (200, "", json.dumps(metadata).encode()),
+        ]) as request:
+            with self.assertRaisesRegex(ValueError, "existing filters"):
+                m.update_saved_search(1, query="new")
+        self.assertEqual(request.call_count, 2)
+        self.assertTrue(all(call.kwargs.get("method", "GET") == "GET" for call in request.call_args_list))
+
+    def test_saved_search_notification_update_requires_unchanged_query_on_readback(self):
+        row = {"id": 1, "searchKey": m.api.DEFAULT_SEARCH_KEY, "description": "Saved",
+               "parameters": {"q": ["original"]}, "notifications": ["PUSH"]}
+        after = {**row, "parameters": {"q": ["unexpected"]}, "notifications": []}
+        with patch.object(m, "_request", side_effect=[
+            (200, "", json.dumps([row]).encode()),
+            (200, "", b""),
+            (200, "", json.dumps([after]).encode()),
+        ]) as request:
+            with self.assertRaisesRegex(RuntimeError, "verification failed"):
+                m.update_saved_search(1, [])
+        payload = json.loads(request.call_args_list[1].kwargs["data"])
+        self.assertEqual(payload["parameters"], row["parameters"])
+        self.assertEqual(payload["notifications"], [])
 
     def test_invalid_cursor_positions_are_not_silently_clamped(self):
         cursor=base64.urlsafe_b64encode(json.dumps({'offset':-1,'group':0,'conversation':0}).encode()).decode().rstrip('=')

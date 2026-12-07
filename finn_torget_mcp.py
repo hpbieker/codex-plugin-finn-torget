@@ -38,7 +38,7 @@ from tool_contracts import (
     Listing, OwnerListing, SearchResults, OwnerListings, CategoryResults, ListingReads,
     FulltextResults, ListingSeller, Conversations, ConversationMessages, ConversationBatch,
     MessageSearch, MessageSend, ListingUpdateResult, ListingUpdates,
-    ListingOptions, DownloadedImage, DownloadedConversationAttachment, SavedSearch, SavedSearchChange,
+    ListingOptions, DownloadedImage, DownloadedConversationAttachment, SavedSearch, SavedSearchChange, SavedSearchDeletion,
     ListingPublication, ListingCreation, ListingDeletion,
 )
 
@@ -606,7 +606,7 @@ def _download_image(url: str, output_path: str, *, authenticated: bool = False) 
 @mcp.tool()
 @validate_call(config=ConfigDict(strict=True, validate_default=True))
 def search_listings(
-    query: Annotated[str, Field(description='Search words for FINN Torget.')],
+    query: Annotated[str, Field(description='Search words for FINN Torget; may be omitted when saved_search_id is used.')] = "",
     category_ids: Annotated[list[str] | None, Field(description='FINN category IDs.')] = None,
     sub_category_ids: Annotated[list[str] | None, Field(description='FINN subcategory IDs.')] = None,
     product_category_ids: Annotated[list[str] | None, Field(description='FINN product-category IDs returned with kind=product_category, e.g. 2.69.3962.255 for Langrenn.')] = None,
@@ -620,6 +620,7 @@ def search_listings(
     page: Annotated[int, Field(description='Upstream result page, starting at 1. Use returned next_page when continuing the same filters.', strict=True, ge=1)] = 1,
     page_offset: Annotated[int, Field(description='Offset within that API page, starting at 0. Use returned next_page_offset with next_page; avoids skipping results when limit is smaller than a full API page.', strict=True, ge=0)] = 0,
     published_after: Annotated[str | None, Field(description='Optional ISO-8601 date or timestamp; a date means midnight UTC. Return only public ads published strictly after it. Example: 2026-11-01 or 2026-11-01T00:00:00Z.')] = None,
+    saved_search_id: Annotated[PositiveInt | None, Field(description='Run this saved public Torget search by ID. Requires FINN login. Other search filters must be omitted.')] = None,
     seller_type: Annotated[Literal['private', 'professional'] | None, Field(description='Use private for private sales only, or professional for professional sellers only. Omit to include both.')] = None,
     include_details: Annotated[
         list[Literal['description', 'key_info', 'images']] | None,
@@ -638,6 +639,9 @@ def search_listings(
         raise ValueError("page must be a positive integer; page_offset must be a nonnegative integer")
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
+    if saved_search_id is not None and any((query.strip(), category_ids, sub_category_ids, product_category_ids, location,
+            condition, price_from is not None, price_to is not None, for_rent is not None, seller_type is not None)):
+        raise ValueError("saved_search_id cannot be combined with other search filters")
     if published_after is not None:
         published_after = _normalize_publication_cutoff(published_after).isoformat()
     if location is not None and (not isinstance(location, list) or any(
@@ -651,13 +655,35 @@ def search_listings(
         raise ValueError("include_details must contain unique fields")
     if product_category_ids is not None and sub_category_ids is not None:
         raise ValueError("Use product_category_ids or sub_category_ids, not both")
-    args = argparse.Namespace(query=query, sort=None, price_from=price_from, price_to=price_to,
-        published=None, page=page, location=location or [], category=category_ids or [],
-        sub_category=sub_category_ids or [], product_category=product_category_ids or [], condition=condition or [],
-        trade_type=None, for_rent=None if for_rent is None else ("rent" if for_rent else "buy"),
-        seller={"private": "private", "professional": "dealer"}.get(seller_type), param=[],
-        search_key=api.DEFAULT_SEARCH_KEY)
-    url = api._search_api_url(args)
+    rental_filter = "all" if for_rent is None else ("rent" if for_rent else "buy")
+    if saved_search_id is None:
+        args = argparse.Namespace(query=query, sort=None, price_from=price_from, price_to=price_to,
+            published=None, page=page, location=location or [], category=category_ids or [],
+            sub_category=sub_category_ids or [], product_category=product_category_ids or [], condition=condition or [],
+            trade_type=None, for_rent=None if for_rent is None else ("rent" if for_rent else "buy"),
+            seller={"private": "private", "professional": "dealer"}.get(seller_type), param=[],
+            search_key=api.DEFAULT_SEARCH_KEY)
+        url = api._search_api_url(args)
+    else:
+        status, _, body = _request(api.SAVED_SEARCH_SETTINGS_URL,
+            headers={"Accept": "application/json"}, authenticated=True, timeout=60)
+        rows = _saved_search_rows(status, body, "FINN saved searches")
+        selected = _saved_search_by_id(rows, saved_search_id)
+        saved_params = selected.get("parameters")
+        if selected.get("searchKey") != api.DEFAULT_SEARCH_KEY or not isinstance(saved_params, dict):
+            raise ValueError("Selected saved search is not a supported public Torget search")
+        params = {key: value for key, value in saved_params.items()
+                  if key not in {"stored-id", "page"} and value is not None}
+        params.setdefault("q", "")
+        params["page"] = page
+        url = f"{api.BASE_SEARCH_API_URL}/{api.DEFAULT_SEARCH_KEY}?{urlencode(params, doseq=True)}"
+        rent_values = params.get("for_rent")
+        rent_values = rent_values if isinstance(rent_values, list) else [rent_values]
+        rent_filters = {str(value) for value in rent_values}
+        if rent_filters == {"0"}:
+            rental_filter = "buy"
+        elif rent_filters == {"1"}:
+            rental_filter = "rent"
     status, _, body = _request(url, headers={"User-Agent": "codex-finn-torget/1.0", "Accept": "application/json"})
     data = _parse_json_response(status, body, "FINN search")
     docs = []
@@ -710,9 +736,9 @@ def search_listings(
     result = {"total": total, "page": page, "page_offset": page_offset,
             "returned": len(docs), "has_more": has_more,
             "next_page": next_page, "next_page_offset": next_page_offset, "listings": listings, "include_fields": list(extra_fields),
-            "rental_filter": "all" if for_rent is None else ("rent" if for_rent else "buy"),
+            "rental_filter": rental_filter,
             "rental_facets": rental_facets, "published_after": published_after,
-            "scanned": scanned}
+            "scanned": scanned, "saved_search_id": saved_search_id}
     if include_details is not None:
         _add_search_listing_details(listings, include_details)
         result["include_details"] = include_details
@@ -1236,13 +1262,69 @@ def update_listing(
 @mcp.tool()
 @validate_call(config=ConfigDict(strict=True, validate_default=True))
 def saved_searches() -> list[SavedSearch]:
-    """Read saved FINN search names, IDs, and notification settings."""
+    """Read saved FINN searches, including query text and recognized filters."""
     status, _, body = _request(api.SAVED_SEARCH_SETTINGS_URL,
         headers={"Accept": "application/json"}, authenticated=True, timeout=60)
     rows = _parse_json_response(status, body, "FINN saved searches")
     if not isinstance(rows, list):
         raise RuntimeError("FINN saved search response was not a list")
     return [api._saved_search_summary(row) for row in rows if isinstance(row, dict)]
+
+
+def _saved_search_api_url(search_id: int) -> str:
+    # Confirmed by the existing FINN saved-search helper: GET/DELETE the exact
+    # resource at /saved-search/{id}; do not infer deletion from settings POST.
+    return f"{api.SAVED_SEARCH_CREATE_URL}{search_id}"
+
+
+def _saved_search_api_record(status: int, body: bytes, search_id: int) -> dict | None:
+    if status in (404, 410):
+        return None
+    data = _parse_json_response(status, body, "FINN saved search resource")
+    rows = [data] if isinstance(data, dict) else data if isinstance(data, list) else None
+    if rows is None or any(not isinstance(row, dict) for row in rows):
+        raise RuntimeError("FINN saved search resource returned an unexpected response")
+    if not rows:
+        return None
+    matches = [row for row in rows if str(row.get("id")) == str(search_id)]
+    if len(matches) != 1:
+        raise RuntimeError("FINN saved search resource did not identify the requested search")
+    row = matches[0]
+    deleted = row.get("deleted", False)
+    if type(deleted) is not bool:
+        raise RuntimeError("FINN saved search resource returned an invalid deletion status")
+    return None if deleted else row
+
+
+@mcp.tool()
+@validate_call(config=ConfigDict(strict=True, validate_default=True))
+def delete_saved_search(
+    search_id: Annotated[PositiveInt, Field(description='Positive saved-search ID returned by saved_searches.')],
+) -> RootModel[SavedSearchDeletion]:
+    """Delete one explicitly selected saved FINN search by ID and verify fresh readback."""
+    url = _saved_search_api_url(search_id)
+    status, _, body = _request(url, headers={"Accept": "application/json"}, authenticated=True)
+    before = _saved_search_api_record(status, body, search_id)
+    if before is None:
+        return {"id": search_id, "name": None, "deleted": False,
+                "verified": True, "already_absent": True}
+
+    try:
+        status, _, _ = _request(url, method="DELETE", headers={"Accept": "application/json"}, authenticated=True)
+    except (Exception, SystemExit) as exc:
+        raise RuntimeError("FINN saved search deletion outcome is uncertain; inspect the same ID before retrying") from exc
+    if status >= 400:
+        raise RuntimeError(f"FINN saved search deletion failed with HTTP {status}")
+
+    try:
+        status, _, body = _request(url, headers={"Accept": "application/json"}, authenticated=True)
+        after = _saved_search_api_record(status, body, search_id)
+        if after is not None:
+            raise RuntimeError("Saved search still exists after deletion")
+    except (Exception, SystemExit) as exc:
+        raise RuntimeError("FINN accepted saved search deletion but verification failed; inspect the same ID") from exc
+    return {"id": search_id, "name": before.get("description"),
+            "deleted": True, "verified": True, "already_absent": False}
 
 
 def _notification_codes(notifications):
@@ -1259,34 +1341,115 @@ def _saved_search_rows(status, body, context):
     return rows
 
 
+def _saved_search_by_id(rows: list[dict], search_id: int) -> dict:
+    try:
+        return api._select_saved_search(rows, search_id, None)
+    except SystemExit as exc:
+        raise ValueError(str(exc)) from None
+
+
+def _validate_saved_search_query(search_key: str, parameters: dict) -> None:
+    if search_key != api.DEFAULT_SEARCH_KEY:
+        raise ValueError("Changing the query is supported only for FINN Torget saved searches")
+    expected = api._saved_search_parameters_for_compare(parameters)
+    url = f"{api.BASE_SEARCH_API_URL}/{search_key}?{urlencode(expected, doseq=True)}"
+    status, _, body = _request(url, headers={"User-Agent": "codex-finn-torget/1.0", "Accept": "application/json"})
+    data = _parse_json_response(status, body, "FINN saved search metadata")
+    metadata = data.get("metadata") or {}
+    if not metadata.get("is_savable_search"):
+        raise ValueError("FINN reports that this search cannot be saved")
+    if (metadata.get("search_key") != search_key
+            or api._saved_search_parameters_for_compare(metadata.get("params")) != expected):
+        raise ValueError("FINN did not accept the new query with the existing filters")
+
+
 @mcp.tool()
 @validate_call(config=ConfigDict(strict=True, validate_default=True))
 def update_saved_search(
     search_id: Annotated[PositiveInt, Field(description='Positive saved-search ID returned by saved_searches.')],
-    notifications: Annotated[list[Literal["web", "push", "email"]], Field(description='Complete desired set: any of web, push, email; an empty list disables notifications.')],
+    notifications: Annotated[list[Literal["web", "push", "email"]] | None, Field(description='Replacement notification set. An empty list disables notifications. Omit to keep existing notifications.')] = None,
+    *,
+    query: Annotated[NonBlankText | None, Field(description='New Torget search text. Omit to keep the current text. Existing search filters are preserved.')] = None,
+    name: Annotated[NonBlankText | None, Field(description='New saved-search name, up to 50 characters after trimming. Omit to keep the current name.')] = None,
+    sub_category_ids: Annotated[list[str] | None, Field(description='Replacement FINN subcategory IDs. Omit to keep the current subcategory filter; [] clears it.')] = None,
+    product_category_ids: Annotated[list[str] | None, Field(description='Replacement FINN product-category IDs, e.g. 2.69.3962.255 for Langrenn. Omit to keep the current filter; [] clears it.')] = None,
 ) -> RootModel[SavedSearchChange]:
-    """Replace notifications for one saved FINN search and verify the saved settings."""
-    expected = _notification_codes(notifications)
-    if search_id <= 0:
-        raise ValueError("search_id must be positive")
+    """Update the query, name, category filter, or notifications of a saved FINN search in place."""
+    if notifications is None and query is None and name is None and sub_category_ids is None and product_category_ids is None:
+        raise ValueError("Supply at least one of query, name, notifications, or category filters")
+    if sub_category_ids is not None and product_category_ids is not None:
+        raise ValueError("Use product_category_ids or sub_category_ids, not both")
+    if name is not None:
+        name = name.strip()
+        if len(name) > 50:
+            raise ValueError("Saved-search name must contain 1 to 50 characters")
+
     status, _, body = _request(api.SAVED_SEARCH_SETTINGS_URL, headers={"Accept": "application/json"}, authenticated=True)
     rows = _saved_search_rows(status, body, "FINN saved searches")
-    selected = api._select_saved_search(rows, search_id, None)
+    selected = _saved_search_by_id(rows, search_id)
     payload = {key: selected.get(key) for key in ("id", "type", "userKey", "searchKey", "description", "parameters")}
-    payload["notifications"] = expected
-    status, _, _ = _request(api.SAVED_SEARCH_SETTINGS_URL, method="POST",
-        data=json.dumps(payload, ensure_ascii=False).encode(),
-        headers={"Content-Type": "application/json"}, authenticated=True)
+    payload["notifications"] = (selected.get("notifications") or []) if notifications is None else _notification_codes(notifications)
+    if name is not None:
+        payload["description"] = name
+    if query is not None or sub_category_ids is not None or product_category_ids is not None:
+        if not isinstance(payload["parameters"], dict):
+            raise ValueError("Existing saved-search parameters could not be read")
+        parameters = dict(payload["parameters"])
+        if query is not None:
+            query = query.strip()
+            parameters["q"] = [query]
+        if sub_category_ids is not None:
+            if any(not isinstance(value, str) or re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", value) is None
+                   for value in sub_category_ids):
+                raise ValueError("sub_category_ids must contain dotted FINN subcategory IDs")
+            if sub_category_ids:
+                parameters["sub_category"] = list(dict.fromkeys(sub_category_ids))
+                parameters.pop("product_category", None)
+            else:
+                parameters.pop("sub_category", None)
+        if product_category_ids is not None:
+            if any(not isinstance(value, str) or re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", value) is None
+                   for value in product_category_ids):
+                raise ValueError("product_category_ids must contain dotted FINN product-category IDs")
+            if product_category_ids:
+                parameters["product_category"] = list(dict.fromkeys(product_category_ids))
+                parameters.pop("sub_category", None)
+            else:
+                parameters.pop("product_category", None)
+        payload["parameters"] = parameters
+        _validate_saved_search_query(payload["searchKey"], payload["parameters"])
+
+    try:
+        status, _, _ = _request(api.SAVED_SEARCH_SETTINGS_URL, method="POST",
+            data=json.dumps(payload, ensure_ascii=False).encode(),
+            headers={"Content-Type": "application/json"}, authenticated=True)
+    except (Exception, SystemExit) as exc:
+        raise RuntimeError("FINN saved search update outcome is uncertain; inspect the search before retrying") from exc
     if status >= 400:
-        raise RuntimeError(f"FINN notification update failed with HTTP {status}")
-    # The endpoint may return an empty body; always verify with a fresh GET.
-    status, _, body = _request(api.SAVED_SEARCH_SETTINGS_URL, headers={"Accept": "application/json"}, authenticated=True)
-    verified_rows = _saved_search_rows(status, body, "FINN saved searches readback")
-    verified = api._select_saved_search(verified_rows, search_id, None)
-    actual = verified.get("notifications") or []
-    if set(actual) != set(expected):
-        raise RuntimeError("FINN notification preferences did not match the requested notifications")
-    return {"id": search_id, "name": verified.get("description"), "notifications": actual, "verified": True}
+        raise RuntimeError(f"FINN saved search update failed with HTTP {status}")
+
+    try:
+        status, _, body = _request(api.SAVED_SEARCH_SETTINGS_URL, headers={"Accept": "application/json"}, authenticated=True)
+        verified_rows = _saved_search_rows(status, body, "FINN saved searches readback")
+        verified = api._select_saved_search(verified_rows, search_id, None)
+        actual = verified.get("notifications") or []
+        if (verified.get("searchKey") != payload["searchKey"]
+                or verified.get("description") != payload["description"]
+                or api._saved_search_parameters_for_compare(verified.get("parameters"))
+                   != api._saved_search_parameters_for_compare(payload["parameters"])
+                or set(actual) != set(payload["notifications"])):
+            raise RuntimeError("Saved search fields did not match the requested settings")
+    except (Exception, SystemExit) as exc:
+        raise RuntimeError("FINN accepted the saved search update but verification failed; inspect the search before retrying") from exc
+
+    result = {"id": search_id, "name": verified.get("description"), "notifications": actual, "verified": True}
+    if query is not None:
+        result["query"] = verified["parameters"]["q"][0]
+    if sub_category_ids is not None:
+        result["sub_category_ids"] = verified["parameters"].get("sub_category", [])
+    if product_category_ids is not None:
+        result["product_category_ids"] = verified["parameters"].get("product_category", [])
+    return result
 
 
 @mcp.tool()
@@ -1295,12 +1458,16 @@ def create_saved_search(
     query: str,
     name: str | None = None,
     category_ids: list[str] | None = None,
+    sub_category_ids: list[str] | None = None,
+    product_category_ids: list[str] | None = None,
     location: list[LocationCode] | None = None,
     price_from: Annotated[NonNegativeInt | None, Field(description='Amount in NOK, zero or greater.')] = None,
     price_to: Annotated[NonNegativeInt | None, Field(description='Amount in NOK, zero or greater.')] = None,
     notifications: Annotated[list[Literal["web", "push", "email"]] | None, Field(description='Desired web, push, email notifications; [] disables all, omitted enables all three.')] = None,
 ) -> RootModel[SavedSearchChange]:
-    """Create a saved FINN search from live search metadata and verify it by ID."""
+    """Create a saved FINN search with optional category and subcategory filters."""
+    if sub_category_ids is not None and product_category_ids is not None:
+        raise ValueError("Use product_category_ids or sub_category_ids, not both")
     if price_from is not None and price_to is not None and price_from > price_to:
         raise ValueError("price_from cannot exceed price_to")
     chosen_channels = ["web", "push", "email"] if notifications is None else notifications
@@ -1308,7 +1475,7 @@ def create_saved_search(
     args = argparse.Namespace(query=query, name=name, channel=chosen_channels,
         search_key=api.DEFAULT_SEARCH_KEY, sort=None, price_from=price_from, price_to=price_to,
         published=None, page=None, location=location or [], category=category_ids or [],
-        sub_category=[], product_category=[], condition=[], trade_type=None, for_rent=None,
+        sub_category=sub_category_ids or [], product_category=product_category_ids or [], condition=[], trade_type=None, for_rent=None,
         seller=None, param=[], timeout=30)
     status, _, body = _request(api._search_api_url(args), headers={"User-Agent": "codex-finn-torget/1.0", "Accept": "application/json"})
     metadata_data = _parse_json_response(status, body, "FINN saved search metadata")
@@ -1342,13 +1509,19 @@ def create_saved_search(
         verified = api._select_saved_search(after, created_id, None)
         if (created_id in before_ids or verified.get("description") != label
                 or verified.get("searchKey") != search_key
-                or api._saved_search_parameters_for_compare(verified.get("parameters")) != parameters
+                or api._saved_search_parameters_for_compare(verified.get("parameters"))
+                   != api._saved_search_parameters_for_compare(parameters)
                 or set(verified.get("notifications") or []) != set(expected_notifications)):
             raise RuntimeError("Saved search fields did not match the requested settings")
     except (Exception, SystemExit) as exc:
         raise RuntimeError("FINN accepted saved search creation but verification failed; inspect saved_searches before retrying") from exc
-    return {"id": created_id, "name": verified.get("description"),
+    result = {"id": created_id, "name": verified.get("description"),
         "notifications": verified.get("notifications") or [], "verified": True}
+    if sub_category_ids is not None:
+        result["sub_category_ids"] = verified["parameters"].get("sub_category", [])
+    if product_category_ids is not None:
+        result["product_category_ids"] = verified["parameters"].get("product_category", [])
+    return result
 
 
 @mcp.tool()

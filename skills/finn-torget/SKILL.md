@@ -26,12 +26,12 @@ Paid promotions, paid packages, seller-paid shipping, and paid upgrades are unsu
 Use `search_listings` for public listings, `search_categories` for literal category or category-path matches, and `list_categories` for paginated category browsing.
 
 - `for_rent` omitted or null searches all listings; true selects rentals and false selects items for sale.
-- For private sales only, use `search_listings(seller_type="private")`. Skip separate seller checks for filtered results. Keep the filter across pages.
+- For private sales only, use `search_listings(seller_type="private")`. Skip separate seller checks for filtered results. Keep the filter across pages. Saved searches use their saved filters.
 - `location` accepts dotted numeric FINN codes, not place names. Oslo is `0.20061`. Use verified codes for other locations rather than guessing.
 - Start with `page=1, page_offset=0`. Continue with both `next_page` and `next_page_offset`, keeping filters unchanged. A result limit can leave the continuation on the same API page.
 - `total` is the query-wide match count, not the number returned on one page. Null means no reliable total was supplied. FINN may limit accessible pages below that total; report this coverage limit.
 - `has_more=null` means continuation could not be established from the API metadata.
-- `published_after` accepts an ISO-8601 date or timestamp and filters public results strictly newer than that instant. A date such as `2026-11-01` means midnight UTC; timestamps must include a timezone. Continue using the returned page and offset, keeping the same cutoff. `scanned` counts upstream records examined on that page; records without a parseable timestamp are excluded when a cutoff is active.
+- `published_after` accepts an ISO-8601 date or timestamp and filters public results strictly newer than that instant. A date such as `2026-11-01` means midnight UTC; timestamps must include a timezone. It works with direct searches and with `saved_search_id`; running a saved search requires FINN authentication. Continue using the returned page and offset, keeping the same cutoff. `scanned` counts upstream records examined on that page; records without a parseable timestamp are excluded when a cutoff is active.
 
 Use `include_details` on `search_listings` to select `description`, `key_info`, or `images` for the returned page. Detail reads run separately, so cost grows with the number of returned listings. A failed detail read leaves the search result in place with `details_error`. Use `get_public_listing` or `get_public_listings_many` when you already know the IDs or need details for only a subset of results. Public detail reads do not require login.
 
@@ -93,9 +93,9 @@ An out-of-range index or existing destination does not indicate a broken downloa
 
 ## Saved searches
 
-Use `saved_searches` to read saved searches and their IDs. Use `create_saved_search` to create one and `update_saved_search(search_id, notifications=[...])` to replace notification settings.
+Use `saved_searches` to read saved searches and their IDs, query text, and recognized filters. The `filters` object exposes known criteria and omits internal IDs and unknown opaque fields. Use `create_saved_search` to create one, `update_saved_search(search_id, query=..., name=..., product_category_ids=..., sub_category_ids=..., notifications=[...])` to update one, or `delete_saved_search(search_id)` to permanently delete one exact search. Deletion uses FINN's saved-search resource endpoint and verifies that a fresh read by the same ID no longer returns the search. Omitted fields and existing filters are preserved during updates. Query changes are supported for Torget searches. Use `product_category_ids` for results returned by category search with `kind=product_category`, such as `2.69.3962.255` for Langrenn; use `sub_category_ids` for a parent category such as `1.69.3962` for Skisport. Do not pass a product category ID through `category_ids`.
 
-Supported notification values are `web`, `push`, and `email`. An empty list disables notifications. Omitting notifications during creation preserves the default selection. Creation verifies the saved ID, query parameters, name, and notification set. Inspect an uncertain creation before considering another attempt.
+Supported notification values are `web`, `push`, and `email`. An empty list disables notifications. Omitting notifications during creation preserves the default selection. Both tools verify the saved ID, query parameters, name, and notification set. Inspect an uncertain result before considering another attempt.
 
 ## Conversations and sending messages
 

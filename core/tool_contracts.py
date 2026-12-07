@@ -65,6 +65,7 @@ class SearchResults(TypedDict):
     rental_facets: dict[str, int]
     published_after: str | None
     scanned: int
+    saved_search_id: int | None
 
 
 class OwnerListings(TypedDict):
@@ -276,13 +277,26 @@ class SavedSearch(TypedDict):
     name: str | None
     notifications: list[str]
     category: str | None
+    query: str | None
+    filters: dict[str, Any]
 
 
 class SavedSearchChange(TypedDict):
     id: int
     name: str | None
+    query: NotRequired[str]
+    sub_category_ids: NotRequired[list[str]]
+    product_category_ids: NotRequired[list[str]]
     notifications: list[str]
     verified: Literal[True]
+
+
+class SavedSearchDeletion(TypedDict):
+    id: int
+    name: str | None
+    deleted: bool
+    verified: bool
+    already_absent: bool
 
 
 class ListingPublication(TypedDict, total=False):
