@@ -34,12 +34,12 @@ class ReadAddressTests(unittest.TestCase):
              patch.object(m, '_listing_state', return_value=state), \
              patch.object(m, '_request') as request, \
              patch.object(m, '_listing_search_metadata') as search:
-            _, result = asyncio.run(m.mcp.call_tool(tool, arguments))
+            result = asyncio.run(m.mcp.call_tool(tool, arguments)).structured_content
         owner.assert_called_once_with('123')
         fetch.assert_called_once_with('123')
         request.assert_not_called()
         search.assert_not_called()
-        errors = list(Draft202012Validator(self.tools[tool].outputSchema).iter_errors(result))
+        errors = list(Draft202012Validator(self.tools[tool].output_schema).iter_errors(result))
         self.assertEqual(errors, [])
         return result
 

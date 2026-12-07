@@ -16,7 +16,7 @@ This is an unofficial integration and is not affiliated with FINN.
 ## Requirements
 
 - Codex with plugin support.
-- [uv](https://docs.astral.sh/uv/) available in the `PATH` used by Codex.
+- [uv](https://docs.astral.sh/uv/) available during installation. Codex does not run uv at startup.
 - Python available through uv. The current version has been tested with Python 3.13.
 - A FINN account signed in through Safari for private listings, messages, seller profiles, and other account features.
 - **CurlSafariServer**, provided by [curl-safari](https://github.com/hpbieker/codex-plugin-curl-safari), installed and running for Safari authentication. Follow the installation instructions in that repository; this dependency is not bundled with the FINN Torget plugin. It must be able to read Safari cookies; macOS may require Full Disk Access for the server app.
@@ -36,7 +36,19 @@ codex plugin marketplace add .
 codex plugin add codex-plugin-finn-torget@finn-torget-local
 ```
 
-The launcher finds `uv` through `PATH` and creates a Python environment and installs dependencies on first use. No fixed installation directory is required.
+Before first use of each installed version, provision its package-local
+`.venv` from the lockfile. For Codex's default local cache:
+
+```sh
+plugin_dir="${CODEX_HOME:-$HOME/.codex}/plugins/cache/finn-torget-local/codex-plugin-finn-torget/0.1.14"
+cd "$plugin_dir"
+uv venv --python 3.13 .venv
+uv pip sync --python .venv/bin/python requirements.lock
+```
+
+Use the installed version's directory if it differs. The launcher executes
+`./.venv/bin/python` directly from the plugin directory; it does not install
+or resolve dependencies, start a shell, or require uv on Codex's runtime PATH.
 
 For authenticated features, sign in to FINN in Safari and start CurlSafariServer. Its default socket is `/private/tmp/curl-safari.sock`; set `CURL_SAFARI_SOCKET_PATH` in the server environment if your installation uses another location.
 
@@ -83,7 +95,7 @@ To install dependencies and run the tests:
 
 ```sh
 uv venv .venv
-uv pip install --python .venv/bin/python -r requirements.txt
+uv pip sync --python .venv/bin/python requirements.lock
 .venv/bin/python -m unittest discover -s tests
 ```
 

@@ -35,12 +35,12 @@ with patch.object(mod,'update_listing',side_effect=update) as writer:
         else:raise AssertionError(invalid)
         writer.assert_not_called()
 tools=asyncio.run(mod.mcp.list_tools())
-schema=next(t.inputSchema for t in tools if t.name=='update_listings_many')
+schema=next(t.input_schema for t in tools if t.name=='update_listings_many')
 assert set(schema['properties'])=={'updates','verify_public'},schema
 assert schema['properties']['updates']['maxItems']==50
 assert schema['$defs']['ListingUpdate']['additionalProperties'] is False
 assert schema['$defs']['ListingUpdate']['required']==['listing_id']
 assert 'image_paths' not in schema['$defs']['ListingUpdate']['properties']
-single = next(t.inputSchema for t in tools if t.name == 'update_listing')
+single = next(t.input_schema for t in tools if t.name == 'update_listing')
 assert 'image_paths' in single['properties']
 print('finn-torget: validation, patch isolation, partial failure, order, and MCP schema passed')

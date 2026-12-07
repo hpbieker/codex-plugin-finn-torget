@@ -63,13 +63,13 @@ class FulltextStatusArrayTests(unittest.TestCase):
 
     def test_machine_readable_contract_and_listing_all_unchanged(self):
         tools = asyncio.run(m.mcp.list_tools())
-        schema = next(t.inputSchema for t in tools if t.name == 'search_listings_fulltext')
+        schema = next(t.input_schema for t in tools if t.name == 'search_listings_fulltext')
         status = schema['properties']['status_facet']
         self.assertEqual(status['type'], 'array')
         self.assertEqual(status['default'], ['ACTIVE'])
         self.assertEqual(status['items']['enum'], ['ACTIVE', 'DRAFT', 'DISPOSED'])
         self.assertEqual(status['minItems'], 1)
-        listing = next(t.inputSchema for t in tools if t.name == 'list_listings')
+        listing = next(t.input_schema for t in tools if t.name == 'list_listings')
         self.assertEqual(listing['properties']['status_facet']['type'], 'string')
 
 

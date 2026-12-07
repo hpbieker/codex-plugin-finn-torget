@@ -93,7 +93,7 @@ class SellerTests(unittest.TestCase):
     def test_tool_schema(self):
         tools=asyncio.run(m.mcp.list_tools())
         tool=next(t for t in tools if t.name=='get_listing_seller')
-        self.assertEqual(tool.inputSchema['required'],['listing_id'])
-        self.assertEqual(set(tool.inputSchema['properties']),{'listing_id'})
+        self.assertEqual(tool.input_schema['required'],['listing_id'])
+        self.assertEqual(set(tool.input_schema['properties']),{'listing_id'})
 
 if __name__=='__main__': unittest.main()

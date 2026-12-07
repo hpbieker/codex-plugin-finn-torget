@@ -22,8 +22,10 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse, urljoin, urlencode, quote
 from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
 
+import anyio
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from pydantic import BaseModel, ConfigDict, Field, RootModel, StrictBool, model_validator, validate_call
-from mcp.server.fastmcp import FastMCP
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "core"))
@@ -65,7 +67,33 @@ DETAIL_FIELDS = ('price', 'images', 'condition', 'shoe_size', 'state', 'state_ra
 SUMMARY_FIELDS = ('subtitle', 'state', 'expires', 'url')
 SEARCH_FIELDS = ('price', 'location', 'published', 'url', 'trade_type', 'ad_type')
 
-mcp = FastMCP("FINN Torget")
+class FinnTorgetMCPServer(MCPServer):
+    """Preserve single-request execution for the shared stdio process.
+
+    FINN helpers use process-wide stdout redirection and local draft scratch
+    files. SDK 2 runs synchronous tool functions in worker threads, so keep
+    requests serialized as they were with the SDK 1 synchronous dispatch.
+    """
+
+    def __init__(self):
+        super().__init__("FINN Torget", version="0.1.14")
+        self._finn_tool_lock = anyio.Lock()
+
+    async def call_tool(self, name, arguments, context=None):
+        async with self._finn_tool_lock:
+            try:
+                return await super().call_tool(name, arguments, context)
+            except UnexpectedToolError as exc:
+                # The existing app's intentionally actionable validation and
+                # operation errors should remain visible instead of becoming
+                # generic exceptions after the major SDK upgrade.
+                cause = exc.__cause__
+                if isinstance(cause, (ValueError, RuntimeError, FileNotFoundError)):
+                    raise ToolError(f"Error executing tool {name}: {cause}") from exc
+                raise
+
+
+mcp = FinnTorgetMCPServer()
 
 
 _CONDITION_LABELS = (
@@ -1647,4 +1675,4 @@ def update_listings_many(
             "verify_public": verify_public, "results": results}
 
 if __name__ == "__main__":
-    mcp.run()
+    mcp.run(transport="stdio")

@@ -1,6 +1,6 @@
 {
   "name": "codex-plugin-finn-torget",
-  "version": "0.1.12",
+  "version": "0.1.14",
   "description": "Search FINN Torget, manage listings and saved searches, inspect sellers, and exchange messages.",
   "author": {
     "name": "Hans Petter Bieker"

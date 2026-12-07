@@ -26,9 +26,9 @@ class ContractTests(unittest.TestCase):
     def test_all_tools_publish_valid_output_schemas(self):
         for name, tool in self.tools.items():
             with self.subTest(tool=name):
-                self.assertIsNotNone(tool.outputSchema)
-                Draft202012Validator.check_schema(tool.outputSchema)
-                Draft202012Validator.check_schema(tool.inputSchema)
+                self.assertIsNotNone(tool.output_schema)
+                Draft202012Validator.check_schema(tool.output_schema)
+                Draft202012Validator.check_schema(tool.input_schema)
 
     def test_schema_rejects_bad_inputs_before_execution(self):
         cases = [
@@ -55,7 +55,7 @@ class ContractTests(unittest.TestCase):
         ]
         for tool, args in cases:
             with self.subTest(tool=tool, args=args):
-                self.assertTrue(list(Draft202012Validator(self.tools[tool].inputSchema).iter_errors(args)))
+                self.assertTrue(list(Draft202012Validator(self.tools[tool].input_schema).iter_errors(args)))
 
     def test_direct_calls_reject_invalid_values_without_network_or_writes(self):
         calls = [
@@ -84,7 +84,7 @@ class ContractTests(unittest.TestCase):
         # Synthetic opaque ID includes both URL-safe punctuation characters.
         conversation_id='test_Conversation-ID_123'
         args={'conversation_id':conversation_id}
-        self.assertFalse(list(Draft202012Validator(self.tools['get_conversation'].inputSchema).iter_errors(args)))
+        self.assertFalse(list(Draft202012Validator(self.tools['get_conversation'].input_schema).iter_errors(args)))
         with patch.object(m,'_message_context',return_value=('https://www.finn.no/messages','123')), patch.object(m,'_finn_messages',return_value=[]) as read, patch.object(m,'_message_json'), patch.object(m,'_send_text',return_value={}) as send:
             result=m.get_conversation(conversation_id)
             self.assertEqual(result['conversation_id'],conversation_id)
@@ -100,7 +100,7 @@ class ContractTests(unittest.TestCase):
 
     def test_mcp_roundtrip_preserves_selected_fields(self):
         with patch.object(m,'_request',return_value=(200,'https://www.finn.no',b'{"total":1,"summaries":[{"id":"123","data":{"title":"Test"}}]}')):
-            content, structured=asyncio.run(m.mcp.call_tool('list_listings',{}))
+            structured=asyncio.run(m.mcp.call_tool('list_listings',{})).structured_content
         self.assertEqual(structured['listings'],[{'id':'123','title':'Test'}])
         self.assertNotIn('price',structured['listings'][0])
 
@@ -111,12 +111,12 @@ class ContractTests(unittest.TestCase):
         state={'state':'Active','state_raw':'ACTIVE','state_source':'owner_by_id',
                'publication_status':'published','publication_status_verified':True}
         with patch.object(m,'_torget_owner_lookup',return_value=(200,{'id':'123'})), patch.object(m,'_html_state',form), patch.object(m.api,'_item_put_body_from_create_html',return_value=('123',None,{'title':'Test'})), patch.object(m,'_listing_state',return_value=state):
-            content, structured=asyncio.run(m.mcp.call_tool('get_listing',{'listing_id':'123','include_description':False,'include_search_metadata':False}))
+            structured=asyncio.run(m.mcp.call_tool('get_listing',{'listing_id':'123','include_description':False,'include_search_metadata':False})).structured_content
         self.assertEqual(structured['id'],'123')
         for field in ('listing_id','description','search_metadata','snippets'):
             self.assertNotIn(field,structured)
         tool=self.tools['get_listing']
-        self.assertFalse(list(Draft202012Validator(tool.outputSchema).iter_errors(structured)))
+        self.assertFalse(list(Draft202012Validator(tool.output_schema).iter_errors(structured)))
 
     def test_output_contract_preserves_missing_and_false_seller_values(self):
         payload={'listing_id':'123','seller':dict.fromkeys(['name','profile_url','type','member_since','identity_verified','rating_score','rating_count'])}
