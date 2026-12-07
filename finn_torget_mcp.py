@@ -5,7 +5,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import base64
 import html
-from datetime import datetime
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 import io
 import json
@@ -314,6 +314,249 @@ def _parse_json_response(status: int, body: bytes, service: str):
         raise RuntimeError(f"{service} returned invalid JSON") from exc
 
 
+class _PublicListingParser(HTMLParser):
+    """Extract listing fields from the public, server-rendered Torget page."""
+
+    def __init__(self):
+        super().__init__()
+        self.product: dict | None = None
+        self.title = ""
+        self.description = ""
+        self.location = ""
+        self.key_info: dict[str, str] = {}
+        self.image_urls: list[str] = []
+        self._script = False
+        self._script_text: list[str] = []
+        self._capture: str | None = None
+        self._capture_depth = 0
+        self._capture_skip_depth = 0
+        self._capture_text: list[str] = []
+        self._key_section_depth = 0
+        self._key_paragraph_depth = 0
+        self._key_paragraph_text: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if tag == "img":
+            first_candidate = (values.get("srcset") or "").partition(",")[0].split()
+            self.image_urls.extend(url for url in (
+                first_candidate[0] if first_candidate else None, values.get("src"),
+            ) if url)
+            return
+        if tag == "script" and values.get("type") == "application/ld+json":
+            self._script = True
+            self._script_text = []
+        if self._capture is not None:
+            self._capture_depth += 1
+            if self._capture_skip_depth:
+                self._capture_skip_depth += 1
+            elif self._capture == "description" and values.get("data-testid") == "toggle-description":
+                self._capture_skip_depth = 1
+                self._capture_text.append(" ")
+        elif values.get("data-testid") in {"object-title", "description", "object-address"}:
+            self._capture = values["data-testid"]
+            self._capture_depth = 1
+            self._capture_text = []
+        if tag == "section" and values.get("aria-label") == "Nøkkelinfo":
+            self._key_section_depth += 1
+        elif self._key_section_depth:
+            self._key_section_depth += 1
+        if tag == "p" and self._key_section_depth and not self._key_paragraph_depth:
+            self._key_paragraph_depth = 1
+            self._key_paragraph_text = []
+        elif self._key_paragraph_depth:
+            self._key_paragraph_depth += 1
+
+    def handle_endtag(self, tag):
+        if self._script and tag == "script":
+            self._script = False
+            try:
+                data = json.loads("".join(self._script_text))
+            except (ValueError, UnicodeError):
+                data = None
+            product = self._find_product(data)
+            if product is not None:
+                self.product = product
+        if self._capture is not None:
+            self._capture_depth -= 1
+            if self._capture_skip_depth:
+                self._capture_skip_depth -= 1
+                if self._capture_skip_depth == 0:
+                    self._capture_text.append(" ")
+            if self._capture_depth == 0:
+                value = " ".join("".join(self._capture_text).split())
+                if self._capture == "object-title":
+                    self.title = value
+                elif self._capture == "description":
+                    self.description = value
+                elif self._capture == "object-address":
+                    self.location = value
+                self._capture = None
+                self._capture_skip_depth = 0
+        if self._key_paragraph_depth:
+            self._key_paragraph_depth -= 1
+            if self._key_paragraph_depth == 0 and tag == "p":
+                value = " ".join("".join(self._key_paragraph_text).split())
+                label, separator, detail = value.partition(":")
+                if separator and label.strip() and detail.strip():
+                    self.key_info[label.strip()] = detail.strip()
+        if self._key_section_depth:
+            self._key_section_depth -= 1
+
+    def handle_data(self, data):
+        if self._script:
+            self._script_text.append(data)
+        if self._capture is not None and not self._capture_skip_depth:
+            self._capture_text.append(data)
+        if self._key_paragraph_depth:
+            self._key_paragraph_text.append(data)
+
+    @classmethod
+    def _find_product(cls, data):
+        if isinstance(data, list):
+            for item in data:
+                product = cls._find_product(item)
+                if product is not None:
+                    return product
+        elif isinstance(data, dict):
+            if data.get("@type") == "Product":
+                return data
+            for item in data.get("@graph", []):
+                product = cls._find_product(item)
+                if product is not None:
+                    return product
+        return None
+
+
+def _public_image_uris(listing_id: str, image_urls: list[str]) -> list[str]:
+    image_path = re.compile(rf"/dynamic/[^/]+/(item/{listing_id}/[A-Za-z0-9_-]+)")
+    uris = {}
+    for url in image_urls:
+        try:
+            parsed = urlparse(url)
+        except ValueError:
+            continue
+        if parsed.scheme == "https" and parsed.netloc == "images.finncdn.no":
+            match = image_path.fullmatch(parsed.path)
+            if match:
+                uris[match[1]] = None
+    return list(uris)
+
+
+def _read_public_listing(listing_id: str) -> dict:
+    url = f"https://www.finn.no/recommerce/forsale/item/{listing_id}"
+    status, final_url, body = _request(url, headers={
+        "User-Agent": "codex-finn-torget/1.0",
+        "Accept": "text/html",
+    })
+    if status == 404 or status == 410:
+        raise RuntimeError("Public FINN Torget listing was not found")
+    if status >= 400:
+        raise RuntimeError(f"FINN public listing returned HTTP {status}")
+    final = urlparse(final_url)
+    if (final.scheme != "https" or final.netloc != "www.finn.no"
+            or final.path.rstrip("/") != f"/recommerce/forsale/item/{listing_id}"):
+        raise RuntimeError("FINN returned a different page than the requested public listing")
+
+    parser = _PublicListingParser()
+    parser.feed(body.decode("utf-8", errors="replace"))
+    product = parser.product or {}
+    product_id = str(product.get("sku") or "")
+    if product_id and product_id != listing_id:
+        raise RuntimeError("FINN returned a different public listing ID")
+    title = product.get("name") or parser.title
+    if not isinstance(title, str) or not title.strip():
+        raise RuntimeError("FINN public listing page did not contain a listing title")
+
+    offer = product.get("offers") or {}
+    price = offer.get("price") if isinstance(offer, dict) else None
+    try:
+        price = float(price) if price is not None else None
+        if price is not None and price.is_integer():
+            price = int(price)
+    except (TypeError, ValueError):
+        price = None
+    product_images = product.get("image")
+    if isinstance(product_images, str):
+        product_images = [product_images]
+    if isinstance(product_images, list):
+        parser.image_urls.extend(url for url in product_images if isinstance(url, str))
+    # FINN places its "show more" control inside the description container.
+    # Keep parsing through that control; the full text may follow it in the
+    # server-rendered DOM. Prefer the longer normalized source when JSON-LD
+    # contains the complete description but the DOM only exposes a preview.
+    dom_description = parser.description
+    jsonld_description = product.get("description")
+    descriptions = [value.strip() for value in (dom_description, jsonld_description)
+                    if isinstance(value, str) and value.strip()]
+    description = max(descriptions, key=len) if descriptions else ""
+    result = {"id": listing_id, "title": title.strip(),
+        "url": f"https://www.finn.no/recommerce/forsale/item/{listing_id}",
+        "description": description,
+        "price": price, "location": parser.location or None,
+        "category": None, "key_info": parser.key_info,
+        "images": [{"uri": uri} for uri in _public_image_uris(listing_id, parser.image_urls)]}
+    properties = product.get("additionalProperty") or []
+    for prop in properties:
+        if isinstance(prop, dict) and prop.get("name") == "category":
+            result["category"] = prop.get("value")
+            break
+    if "Tilstand" in parser.key_info:
+        result["condition"] = parser.key_info["Tilstand"]
+    return result
+
+
+@mcp.tool()
+@validate_call(config=ConfigDict(strict=True, validate_default=True))
+def get_public_listing(
+    listing_id: Annotated[ListingId, Field(description='Public FINN Torget ad ID.')],
+    include_description: StrictBool = True,
+) -> RootModel[Listing]:
+    """Read public details and the full visible description of any FINN Torget listing by ID.
+
+    Unlike get_listing, this reads a public ad and does not require the ad to belong to the signed-in account.
+    """
+    listing = _read_public_listing(listing_id)
+    if not include_description:
+        listing.pop("description", None)
+    return listing
+
+
+@mcp.tool()
+@validate_call(config=ConfigDict(strict=True, validate_default=True))
+def get_public_listings_many(
+    listing_ids: Annotated[list[ListingId], Field(description='1–50 public FINN Torget ad IDs. One separate public-page retrieval per ID.', min_length=1, max_length=50)],
+    include_description: StrictBool = True,
+    include_fields: Annotated[Annotated[list[Literal['id', 'title', '*', 'price', 'location', 'url', 'description', 'condition', 'category', 'key_info', 'images']], Field(min_length=1)] | None, Field(description='Additional supported fields: price, location, url, description, condition, category, key_info, images. Use [*] alone to return all public listing details. Defaults to ID and title.')] = None,
+) -> RootModel[ListingReads]:
+    """Read public FINN Torget listing details in input order, with per-ID errors.
+
+    Makes one separate public-page retrieval per ID, up to four in parallel. No login or messages are required.
+    """
+    extra_fields = validate_include_fields(include_fields, (
+        "price", "location", "url", "description", "condition", "category", "key_info", "images"))
+    if not 1 <= len(listing_ids) <= 50:
+        raise ValueError("Provide between 1 and 50 public listing IDs")
+
+    def read_one(listing_id):
+        try:
+            listing = project_listing(_read_public_listing(listing_id), extra_fields)
+            if not include_description:
+                listing.pop("description", None)
+            return {"listing_id": listing_id, "listing": listing}
+        except (Exception, SystemExit) as exc:
+            return {"listing_id": listing_id, "error": {
+                "type": type(exc).__name__,
+                "message": "Could not retrieve this public listing; check its ID and Torget availability."}}
+
+    with ThreadPoolExecutor(max_workers=min(4, len(listing_ids))) as pool:
+        results = list(pool.map(read_one, listing_ids))
+    succeeded = sum("listing" in result for result in results)
+    return {"mode": "per_listing_requests", "include_fields": list(extra_fields),
+            "requested": len(listing_ids), "succeeded": succeeded,
+            "failed": len(listing_ids) - succeeded, "results": results}
+
+
 def _download_image(url: str, output_path: str) -> dict:
     parsed = urlparse(url)
     allowed = {"finn.no", "finncdn.no"}
@@ -358,6 +601,7 @@ def search_listings(
     query: Annotated[str, Field(description='Search words for FINN Torget.')],
     category_ids: Annotated[list[str] | None, Field(description='FINN category IDs.')] = None,
     sub_category_ids: Annotated[list[str] | None, Field(description='FINN subcategory IDs.')] = None,
+    product_category_ids: Annotated[list[str] | None, Field(description='FINN product-category IDs returned with kind=product_category, e.g. 2.69.3962.255 for Langrenn.')] = None,
     location: Annotated[list[LocationCode] | None, Field(description='FINN location codes, not place names. Example: Oslo = 0.20061. Codes use dotted numeric hierarchy, e.g. 0.20061 or 1.20003.20046. Invalid names are rejected locally.')] = None,
     condition: Annotated[list[str] | None, Field(description='Condition labels or FINN values.')] = None,
     price_from: Annotated[NonNegativeInt | None, Field(description='Amount in NOK, zero or greater.')] = None,
@@ -367,6 +611,12 @@ def search_listings(
     include_fields: Annotated[Annotated[list[Literal['id', 'title', '*', 'price', 'location', 'published', 'url', 'trade_type', 'ad_type']], Field(min_length=1)] | None, Field(description='Additional supported fields: price, location, published, url, trade_type, ad_type. Use [*] alone for all fields already available in this operation; never adds detail requests. Defaults: id and title. Explicit id/title selections are also accepted.')] = None,
     page: Annotated[int, Field(description='Upstream result page, starting at 1. Use returned next_page when continuing the same filters.', strict=True, ge=1)] = 1,
     page_offset: Annotated[int, Field(description='Offset within that API page, starting at 0. Use returned next_page_offset with next_page; avoids skipping results when limit is smaller than a full API page.', strict=True, ge=0)] = 0,
+    published_after: Annotated[str | None, Field(description='Optional ISO-8601 date or timestamp; a date means midnight UTC. Return only public ads published strictly after it. Example: 2026-11-01 or 2026-11-01T00:00:00Z.')] = None,
+    seller_type: Annotated[Literal['private', 'professional'] | None, Field(description='Use private for private sales only, or professional for professional sellers only. Omit to include both.')] = None,
+    include_details: Annotated[
+        list[Literal['description', 'key_info', 'images']] | None,
+        Field(min_length=1, max_length=3, description='Optional detail fields (description, key_info, images). Fetches listing details separately, so the cost grows with the number of results returned.'),
+    ] = None,
 ) -> RootModel[SearchResults]:
     """Search public FINN Torget ads and return compact listing data.
 
@@ -380,6 +630,8 @@ def search_listings(
         raise ValueError("page must be a positive integer; page_offset must be a nonnegative integer")
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
+    if published_after is not None:
+        published_after = _normalize_publication_cutoff(published_after).isoformat()
     if location is not None and (not isinstance(location, list) or any(
             not isinstance(code, str) or re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", code) is None
             for code in location)):
@@ -387,10 +639,15 @@ def search_listings(
     if price_from is not None and price_to is not None and price_from > price_to:
         raise ValueError("price_from cannot exceed price_to")
     extra_fields = validate_include_fields(include_fields, ('price', 'location', 'published', 'url', 'trade_type', 'ad_type'))
+    if include_details is not None and len(set(include_details)) != len(include_details):
+        raise ValueError("include_details must contain unique fields")
+    if product_category_ids is not None and sub_category_ids is not None:
+        raise ValueError("Use product_category_ids or sub_category_ids, not both")
     args = argparse.Namespace(query=query, sort=None, price_from=price_from, price_to=price_to,
         published=None, page=page, location=location or [], category=category_ids or [],
-        sub_category=sub_category_ids or [], product_category=[], condition=condition or [],
-        trade_type=None, for_rent=None if for_rent is None else ("rent" if for_rent else "buy"), seller=None, param=[],
+        sub_category=sub_category_ids or [], product_category=product_category_ids or [], condition=condition or [],
+        trade_type=None, for_rent=None if for_rent is None else ("rent" if for_rent else "buy"),
+        seller={"private": "private", "professional": "dealer"}.get(seller_type), param=[],
         search_key=api.DEFAULT_SEARCH_KEY)
     url = api._search_api_url(args)
     status, _, body = _request(url, headers={"User-Agent": "codex-finn-torget/1.0", "Accept": "application/json"})
@@ -399,7 +656,14 @@ def search_listings(
     page_docs = data.get("docs") or []
     if page_offset > len(page_docs):
         raise ValueError("page_offset exceeds the number of records in this API page; use the returned continuation values")
-    for item in page_docs[page_offset:page_offset + limit]:
+    cutoff = _normalize_publication_cutoff(published_after) if published_after else None
+    scanned = 0
+    for item in page_docs[page_offset:]:
+        if len(docs) >= limit:
+            break
+        scanned += 1
+        if cutoff is not None and not _is_newer_than(item.get("timestamp"), cutoff):
+            continue
         price = item.get("price") or {}
         docs.append({"id": item.get("id") or item.get("ad_id"), "title": item.get("heading"),
             "price": price.get("amount") if isinstance(price, dict) else price,
@@ -424,7 +688,7 @@ def search_listings(
     last = paging.get("last")
     if type(current) is not int or current != page:
         raise RuntimeError("FINN returned a different result page than requested")
-    consumed = page_offset + len(docs)
+    consumed = page_offset + scanned
     if consumed < len(page_docs):
         has_more, next_page, next_page_offset = True, page, consumed
     elif type(last) is int:
@@ -434,11 +698,64 @@ def search_listings(
         has_more, next_page, next_page_offset = False, None, None
     else:
         has_more, next_page, next_page_offset = None, None, None
-    return {"total": total, "page": page, "page_offset": page_offset,
+    listings = [project_listing(row, extra_fields) for row in docs]
+    result = {"total": total, "page": page, "page_offset": page_offset,
             "returned": len(docs), "has_more": has_more,
-            "next_page": next_page, "next_page_offset": next_page_offset, "listings": [project_listing(row, extra_fields) for row in docs], "include_fields": list(extra_fields),
+            "next_page": next_page, "next_page_offset": next_page_offset, "listings": listings, "include_fields": list(extra_fields),
             "rental_filter": "all" if for_rent is None else ("rent" if for_rent else "buy"),
-            "rental_facets": rental_facets}
+            "rental_facets": rental_facets, "published_after": published_after,
+            "scanned": scanned}
+    if include_details is not None:
+        _add_search_listing_details(listings, include_details)
+        result["include_details"] = include_details
+    return result
+
+
+def _add_search_listing_details(listings: list[dict], fields: list[str]) -> None:
+    ids = list(dict.fromkeys(
+        str(row["id"]) for row in listings if re.fullmatch(r"[1-9][0-9]*", str(row["id"]))
+    ))
+    details_by_id = {}
+    for start in range(0, len(ids), 50):
+        batch = get_public_listings_many(ids[start:start + 50], include_fields=fields)
+        details_by_id.update((item["listing_id"], item) for item in batch["results"])
+    for row in listings:
+        detail = details_by_id.get(str(row["id"]))
+        if detail is None:
+            row["details_error"] = {"type": "InvalidListingId", "message": "FINN search did not return a valid listing ID."}
+        elif "error" in detail:
+            row["details_error"] = detail["error"]
+        else:
+            row.update({field: detail["listing"][field] for field in fields
+                        if detail["listing"].get(field) is not None})
+
+
+def _normalize_publication_cutoff(value: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("published_after must be a valid ISO-8601 timestamp with timezone") from exc
+    if len(value) == 10 and parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    elif parsed.tzinfo is None:
+        raise ValueError("published_after must include a timezone, for example Z or +01:00")
+    return parsed.astimezone(timezone.utc)
+
+
+def _is_newer_than(value, cutoff: datetime) -> bool:
+    try:
+        if isinstance(value, (int, float)):
+            stamp = datetime.fromtimestamp(value / 1000 if value > 10**11 else value, tz=timezone.utc)
+        elif isinstance(value, str):
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                return False
+            stamp = stamp.astimezone(timezone.utc)
+        else:
+            return False
+        return stamp > cutoff
+    except (ValueError, OverflowError, OSError):
+        return False
 
 
 def _listing_search_metadata(listing_id: str) -> dict:
@@ -814,7 +1131,22 @@ def download_image(
     """Download one image from the signed-in owner's FINN Torget ad."""
     with _html_state(listing_id) as html_path:
         returned_id, _, data = api._item_put_body_from_create_html(html_path)
-    images = data.get("image") or []
+    return _download_listing_image(returned_id, data.get("image") or [], image_index, output_path)
+
+
+@mcp.tool()
+@validate_call(config=ConfigDict(strict=True, validate_default=True))
+def download_public_image(
+    listing_id: Annotated[ListingId, Field(description='Public FINN Torget ad ID.')],
+    image_index: Annotated[int, Field(description='One-based position in the public listing images.', strict=True, ge=1)],
+    output_path: Annotated[NonBlankText, Field(description='Destination path in an existing local directory. Existing files are never overwritten.')],
+) -> RootModel[DownloadedImage]:
+    """Download one original gallery image from a public FINN Torget ad without login."""
+    listing = _read_public_listing(listing_id)
+    return _download_listing_image(listing_id, listing["images"], image_index, output_path)
+
+
+def _download_listing_image(listing_id: str, images: list[dict], image_index: int, output_path: str) -> dict:
     if not 1 <= image_index <= len(images):
         raise ValueError(f"Image position must be between 1 and {len(images)}")
     image = images[image_index - 1]
@@ -823,7 +1155,7 @@ def download_image(
         raise RuntimeError("FINN did not return a downloadable image URI")
     image_url = urljoin("https://images.finncdn.no/dynamic/original/", uri.lstrip("/"))
     result = _download_image(image_url, output_path)
-    result.update({"listing_id": returned_id, "image_index": image_index,
+    result.update({"listing_id": listing_id, "image_index": image_index,
                    "image_uri": uri})
     return result
 

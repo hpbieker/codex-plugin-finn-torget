@@ -30,7 +30,7 @@ class MCPProtocolTests(unittest.TestCase):
                 async with Client(params, mode=mode, read_timeout_seconds=8) as client:
                     self.assertEqual(client.protocol_version, version)
                     tools = (await client.list_tools()).tools
-                    self.assertEqual(len(tools), 26)
+                    self.assertEqual(len(tools), 29)
                     self.assertTrue(all(t.input_schema and t.output_schema for t in tools))
                     catalogs.append([t.model_dump(by_alias=True, exclude_none=True) for t in tools])
                     invalid = await client.call_tool("update_listing", {"listing_id": "123", "price": True})

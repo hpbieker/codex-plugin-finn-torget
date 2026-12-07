@@ -34,6 +34,7 @@ class Listing(TypedDict, total=False):
     rental_status_verified: bool
     rental_status_source: str | None
     description: str
+    key_info: dict[str, str]
     search_metadata: dict[str, Any]
     snippets: list[dict[str, str]]
 
@@ -45,6 +46,10 @@ class OwnerListing(Listing):
     publication_status_verified: bool
 
 
+class SearchListing(Listing):
+    details_error: NotRequired[dict[str, str]]
+
+
 class SearchResults(TypedDict):
     total: int | None
     page: int
@@ -53,10 +58,13 @@ class SearchResults(TypedDict):
     has_more: bool | None
     next_page: int | None
     next_page_offset: int | None
-    listings: list[Listing]
+    listings: list[SearchListing]
     include_fields: list[str]
+    include_details: NotRequired[list[str]]
     rental_filter: Literal['all', 'rent', 'buy']
     rental_facets: dict[str, int]
+    published_after: str | None
+    scanned: int
 
 
 class OwnerListings(TypedDict):

@@ -26,12 +26,14 @@ Paid promotions, paid packages, seller-paid shipping, and paid upgrades are unsu
 Use `search_listings` for public listings, `search_categories` for literal category or category-path matches, and `list_categories` for paginated category browsing.
 
 - `for_rent` omitted or null searches all listings; true selects rentals and false selects items for sale.
+- For private sales only, use `search_listings(seller_type="private")`. Skip separate seller checks for filtered results. Keep the filter across pages.
 - `location` accepts dotted numeric FINN codes, not place names. Oslo is `0.20061`. Use verified codes for other locations rather than guessing.
 - Start with `page=1, page_offset=0`. Continue with both `next_page` and `next_page_offset`, keeping filters unchanged. A result limit can leave the continuation on the same API page.
 - `total` is the query-wide match count, not the number returned on one page. Null means no reliable total was supplied. FINN may limit accessible pages below that total; report this coverage limit.
 - `has_more=null` means continuation could not be established from the API metadata.
+- `published_after` accepts an ISO-8601 date or timestamp and filters public results strictly newer than that instant. A date such as `2026-11-01` means midnight UTC; timestamps must include a timezone. Continue using the returned page and offset, keeping the same cutoff. `scanned` counts upstream records examined on that page; records without a parseable timestamp are excluded when a cutoff is active.
 
-Search results do not include full descriptions. Selecting additional fields does not fetch missing listing details.
+Use `include_details` on `search_listings` to select `description`, `key_info`, or `images` for the returned page. Detail reads run separately, so cost grows with the number of returned listings. A failed detail read leaves the search result in place with `details_error`. Use `get_public_listing` or `get_public_listings_many` when you already know the IDs or need details for only a subset of results. Public detail reads do not require login.
 
 ## Owner listings and field selection
 
@@ -85,6 +87,7 @@ Use the current image list from `get_listing` to choose positions. Image positio
 - Append local images with `update_listing(image_paths=[...])`.
 - Reorder, remove, or rotate existing images with `move_image`, `remove_image`, and `rotate_image`.
 - Download an owner's original image with `download_image(listing_id, image_index, output_path)`. The destination directory must exist; existing files are not overwritten. Reuse a previous download only when its listing ID and image URI still match.
+- For public ads, read the ordered `images` field with `get_public_listing` or request it with `get_public_listings_many`. Use `download_public_image(listing_id, image_index, output_path)` to download an original image without login. The destination directory must exist, and existing files are never overwritten.
 
 An out-of-range index or existing destination does not indicate a broken download service. On retrieval failure, inspect the current image URI before retrying. After an uncertain upload, compare the listing's image list with expected and uploaded references before considering another attempt; repeating an upload can duplicate photos.
 

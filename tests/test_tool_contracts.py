@@ -30,6 +30,59 @@ class ContractTests(unittest.TestCase):
                 Draft202012Validator.check_schema(tool.output_schema)
                 Draft202012Validator.check_schema(tool.input_schema)
 
+    def test_download_public_image_uses_gallery_order_and_deduplicates_sizes(self):
+        url = "https://www.finn.no/recommerce/forsale/item/123"
+        cdn = "https://images.finncdn.no/dynamic"
+        body = f"""
+            <script type="application/ld+json">
+              {{"@type":"Product","sku":"123","name":"Staver",
+                "image":"{cdn}/1280w/item/123/first"}}
+            </script>
+            <img srcset="{cdn}/1600w/item/123/first 1600w">
+            <img srcset="{cdn}/1600w/item/123/second 1600w">
+            <img src="{cdn}/142w/item/123/first">
+            <img src="{cdn}/142w/item/999/unrelated">
+        """.encode()
+        downloaded = {"path": "/tmp/staver.jpg", "bytes": 15, "content_type": "image/jpeg"}
+        with patch.object(m, "_request", return_value=(200, url, body)), \
+                patch.object(m, "_download_image", return_value=downloaded) as download:
+            listing = m.get_public_listing("123")
+            self.assertEqual(listing["images"], [{"uri": "item/123/first"}, {"uri": "item/123/second"}])
+            result = m.download_public_image("123", 2, "/tmp/staver.jpg")
+            download.assert_called_once_with(f"{cdn}/original/item/123/second", "/tmp/staver.jpg")
+            self.assertEqual(result["image_uri"], "item/123/second")
+            with self.assertRaisesRegex(ValueError, "between 1 and 2"):
+                m.download_public_image("123", 3, "/tmp/staver.jpg")
+
+    def test_public_description_continues_past_show_more_control(self):
+        url = "https://www.finn.no/recommerce/forsale/item/452708096"
+        description = (
+            "Swix Triac 4.0 Aero langrennsstaver i rød og hvit farge. "
+            "Stavene har korkhåndtak og lett konstruksjon til klassisk eller skøyting. "
+            "Passer til langrennstrening og konkurranse. "
+            "Staven er 155 i gammel Swix lengde, men 150 i ny lengde."
+        )
+        before_toggle = description.split("Passer til langrennstrening", 1)[0].rstrip()
+        after_toggle = "Passer til langrennstrening og konkurranse. Staven er 155 i gammel Swix lengde, men 150 i ny lengde."
+        body = f'''<script type="application/ld+json">{{"@type":"Product","sku":"452708096","name":"Swix Triac 4.0 Aero stav"}}</script>
+            <div data-testid="description">{before_toggle}<button data-testid="toggle-description">Vis hele beskrivelsen</button>{after_toggle}</div>'''.encode()
+        with patch.object(m, "_request", return_value=(200, url, body)):
+            listing = m.get_public_listing("452708096")
+        self.assertEqual(listing["description"], description)
+
+    def test_public_batch_omits_disabled_description_even_when_requested(self):
+        example = {"id": "123", "title": "Test", "description": "Full description"}
+        with patch.object(m, "_read_public_listing", return_value=example):
+            response = asyncio.run(m.mcp.call_tool("get_public_listings_many", {
+                "listing_ids": ["123"],
+                "include_description": False,
+                "include_fields": ["description"],
+            }))
+        self.assertEqual(
+            response.structured_content["results"][0]["listing"],
+            {"id": "123", "title": "Test"},
+        )
+
     def test_schema_rejects_bad_inputs_before_execution(self):
         cases = [
             ('get_listing', {'listing_id':'../123'}),

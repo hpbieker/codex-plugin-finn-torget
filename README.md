@@ -9,7 +9,7 @@ This is an unofficial integration and is not affiliated with FINN.
 - **Find items:** Search public listings by keyword, price, category, location, and whether an item is for sale or rent.
 - **Check sellers:** View a seller's name, profile link, membership year, identity verification, and ratings when FINN provides them.
 - **Manage your ads:** Read, create, edit, publish, and delete your own Torget listings. Search across their titles and descriptions or update several listings at once.
-- **Manage photos:** Upload, download, reorder, rotate, and remove listing photos.
+- **Manage photos:** Upload, download, reorder, rotate, and remove photos on your own ads. Download photos from public Torget ads without signing in.
 - **Use messages:** Read conversations, search recent messages, reply, or start a conversation from a listing.
 - **Save searches:** Create saved searches and change their notification settings.
 
@@ -59,6 +59,8 @@ Ask Codex in natural language. For example:
 > Search for used furniture in a specified area and price range.
 
 > Show the seller profile and ratings for a listing.
+
+> Download the second photo from a public FINN Torget ad to a local file.
 
 > Search listing titles and descriptions for a keyword.
 
